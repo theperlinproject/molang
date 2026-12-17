@@ -1,0 +1,221 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-gcc-release-static, os: ubuntu-24.04, cc: gcc-13, cxx: g++-13, type: Release, shared: OFF }
+          - { name: linux-gcc-debug-shared, os: ubuntu-24.04, cc: gcc-13, cxx: g++-13, type: Debug, shared: ON }
+          - { name: linux-clang-release, os: ubuntu-24.04, cc: clang, cxx: clang++, type: Release, shared: OFF }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, cc: gcc, cxx: g++, type: Release, shared: OFF }
+          - { name: windows-msvc-release, os: windows-latest, type: Release, shared: OFF }
+          - { name: windows-msvc-shared, os: windows-latest, type: Release, shared: ON }
+          - { name: windows-clang-cl, os: windows-latest, cc: clang-cl, cxx: clang-cl, type: Release, shared: OFF }
+          - { name: macos-arm64, os: macos-latest, type: Release, shared: OFF }
+          - { name: macos-x64, os: macos-13, type: Release, shared: OFF }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        shell: bash
+        run: |
+          args=(-DCMAKE_BUILD_TYPE=${{ matrix.type }} -DMOLANG_BUILD_SHARED=${{ matrix.shared }})
+          if [ -n "${{ matrix.cxx }}" ]; then args+=(-DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -G Ninja); fi
+          cmake -S . -B build "${args[@]}"
+      - if: matrix.cxx == 'clang-cl'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Build
+        run: cmake --build build --config ${{ matrix.type }} --parallel 4
+      - name: Test
+        run: ctest --test-dir build -C ${{ matrix.type }} --output-on-failure -E molang-differential
+      - name: Differential (reduced)
+        shell: bash
+        run: |
+          exe=$(find build -name 'molang-differential*' -type f \( -perm -u+x -o -name '*.exe' \) | head -1)
+          "$exe" 800
+      - name: Benchmark smoke
+        shell: bash
+        run: |
+          exe=$(find build -name 'molang-bench*' -type f \( -perm -u+x -o -name '*.exe' \) | head -1)
+          "$exe" --quick --json bench-${{ matrix.name }}.json
+      - name: Install and consume with find_package
+        shell: bash
+        run: |
+          cmake --install build --config ${{ matrix.type }} --prefix "$PWD/stage"
+          mkdir consumer && cat > consumer/CMakeLists.txt <<'CMAKE'
+          cmake_minimum_required(VERSION 3.20)
+          project(consumer CXX)
+          find_package(molang 0.1 REQUIRED)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE molang::molang)
+          CMAKE
+          printf '#include <molang/molang.hpp>\nint main(){molang::Scope s;return molang::Expr::Parse("1+1")->Number(s)==2?0:1;}\n' > consumer/main.cpp
+          cmake -S consumer -B consumer/build -DCMAKE_PREFIX_PATH="$PWD/stage" -DCMAKE_BUILD_TYPE=${{ matrix.type }}
+          cmake --build consumer/build --config ${{ matrix.type }}
+          if [ "${{ runner.os }}" = "Windows" ]; then export PATH="$PWD/stage/bin:$PATH"; fi
+          exe=$(find consumer/build -name 'consumer*' -type f \( -perm -u+x -o -name '*.exe' \) | head -1)
+          "$exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: molang-${{ matrix.name }}
+          path: |
+            stage/
+            bench-${{ matrix.name }}.json
+
+  sanitizers:
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitize: ["address;undefined", "thread"]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: |
+          flags="-fsanitize=$(echo '${{ matrix.sanitize }}' | tr ';' ',') -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="$flags" -DMOLANG_BUILD_BENCHMARKS=OFF
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure -E molang-differential
+      - run: ./build/tests/molang-differential 300
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          clang++ -std=c++23 -O1 -g -fsanitize=fuzzer,address,undefined -DMOLANG_LIBFUZZER -Iinclude \
+            src/*.cpp src/simd/Scalar.cpp src/simd/Sse2.cpp src/simd/Sse41.cpp src/simd/Neon.cpp src/simd/Wasm.cpp \
+            -x c++ src/simd/Avx.cpp -mavx -x c++ src/simd/Avx512.cpp -mavx512f tests/fuzz.cpp -ffp-contract=off -o fuzz-molang
+      - run: mkdir -p corpus && ./fuzz-molang -max_total_time=300 -max_len=512 corpus
+
+  opencl-software:
+    # Exact-semantics GPU kernels executed by PoCL on the CPU. This proves the
+    # OpenCL backend compiles and runs; it is not physical GPU testing.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build pocl-opencl-icd ocl-icd-libopencl1
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build
+      - name: Require the OpenCL backend
+        run: |
+          cat > check.cpp <<'CPP'
+          #include <molang/gpu.hpp>
+          #include <cstdio>
+          int main(){ if(!molang::gpu::OpenCLCompiled()) return 2; auto d=molang::gpu::CreateOpenCLDevice(true);
+            if(!d) return 3; std::printf("%s software=%d\n", d->Name(), d->Software()); return 0; }
+          CPP
+          g++ -std=c++23 check.cpp -Iinclude build/libmolang.a -o check && ./check
+      - run: ./build/tests/molang-differential 400
+
+  glsl-validation:
+    # GLSL kernels must compile to SPIR-V; validated with glslang.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build glslang-tools
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
+      - run: ./build/tests/molang-shaders --validate-glsl
+
+  wasm:
+    strategy:
+      matrix:
+        simd: [scalar, simd128]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: "4.0.10"
+      - run: |
+          flags=""; [ "${{ matrix.simd }}" = "simd128" ] && flags="-msimd128"
+          emcmake cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="$flags"
+      - run: cmake --build build --parallel 4
+      - run: |
+          node build/tests/molang-conformance.js
+          node build/tests/molang-differential.js 300
+      - uses: actions/upload-artifact@v4
+        with:
+          name: molang-wasm-${{ matrix.simd }}
+          path: build/libmolang.a
+
+  android:
+    strategy:
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86_64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=${{ matrix.abi }} -DANDROID_PLATFORM=android-26
+      - run: cmake --build build
+
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DMOLANG_BUILD_TESTS=OFF -DMOLANG_BUILD_BENCHMARKS=OFF
+      - run: cmake --build build --config Release -- CODE_SIGNING_ALLOWED=NO
+
+  uwp:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -A x64 -DCMAKE_SYSTEM_NAME=WindowsStore -DCMAKE_SYSTEM_VERSION=10.0 -DMOLANG_BUILD_TESTS=OFF -DMOLANG_BUILD_BENCHMARKS=OFF
+      - run: cmake --build build --config Release
+
+  windows-arm64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -A ARM64 -DMOLANG_BUILD_TESTS=OFF -DMOLANG_BUILD_BENCHMARKS=OFF
+      - run: cmake --build build --config Release
+
+  freebsd:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          prepare: pkg install -y cmake ninja
+          run: |
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake --build build
+            ctest --test-dir build --output-on-failure -E molang-differential
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [native, sanitizers, wasm, android]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Package
+        run: |
+          cd artifacts
+          for d in */; do (cd "$d" && zip -qr "../${d%/}.zip" .); done
+          git -C .. archive --format=zip --prefix=molang-${GITHUB_REF_NAME}/ -o molang-${GITHUB_REF_NAME}-source.zip HEAD
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.zip
