@@ -75,10 +75,14 @@ target_include_directories(molang PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURC
 set_target_properties(molang PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_EXTENSIONS OFF)
 # Every backend must produce identical results, so the compiler may not fuse
 # multiplies and adds behind our back.
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT (MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
-    target_compile_options(molang PRIVATE -ffp-contract=off)
-elseif(MSVC)
+if(MSVC)
     target_compile_options(molang PRIVATE /fp:precise)
+    target_compile_definitions(molang PRIVATE _CRT_SECURE_NO_WARNINGS)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        target_compile_options(molang PRIVATE /clang:-ffp-contract=off)
+    endif()
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(molang PRIVATE -ffp-contract=off)
 endif()
 if(MOLANG_ENABLE_OPENCL AND NOT EMSCRIPTEN AND NOT IOS AND NOT CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
     target_link_libraries(molang PRIVATE ${CMAKE_DL_LIBS})

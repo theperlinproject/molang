@@ -584,22 +584,30 @@ namespace molang::detail {
         auto code = std::make_shared<JitCode>();
         if (!Compiler(k).Build(bytes, code->constants))
             return nullptr;
+        // Entry is placed after a padding prefix: some sanitizers read the
+        // bytes just before an indirect call target.
+        constexpr size_t kPrefix = 64;
         const size_t page = 4096;
-        const size_t size = (bytes.size() + page - 1) & ~(page - 1);
+        const size_t size = (kPrefix + bytes.size() + page - 1) & ~(page - 1);
         void* p = Allocate(size);
         if (!p)
             return nullptr;
-        std::memcpy(p, bytes.data(), bytes.size());
+        std::memset(p, 0xCC, kPrefix);
+        std::memcpy(static_cast<uint8_t*>(p) + kPrefix, bytes.data(), bytes.size());
         if (!Seal(p, size)) {
             Release(p, size);
             return nullptr;
         }
         code->memory = p;
         code->size = size;
-        code->entry = reinterpret_cast<void (*)(const JitArgs*)>(p);
+        code->entry = reinterpret_cast<void (*)(const JitArgs*)>(static_cast<uint8_t*>(p) + kPrefix);
         return code;
     }
 
+    // Generated code carries no function-type signature for UBSan to verify.
+#if defined(__clang__)
+    __attribute__((no_sanitize("function")))
+#endif
     bool RunJit(const JitCode& code, const KernelProgram& k, const BatchColumns& columns, std::span<double> result) {
         const size_t whole = columns.count & ~size_t{3};
         if (whole) {

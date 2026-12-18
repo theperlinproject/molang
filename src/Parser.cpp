@@ -790,6 +790,26 @@ namespace molang::detail {
             Parser parser(source, options, result);
             parser.Run();
         }
+        // Left-associative chains ("1+a+a+...") are parsed in loops, so the
+        // tree can still be deeper than the parser's recursion limit; later
+        // passes recurse over it, so bound the depth to protect the stack.
+        if (result.ok) {
+            const Ast& ast = result.ast;
+            std::vector<std::pair<NodeId, int>> stack{{ast.root, 1}};
+            const int limit = options.maxDepth * 2;
+            while (!stack.empty()) {
+                const auto [id, depth] = stack.back();
+                stack.pop_back();
+                if (depth > limit) {
+                    result.ok = false;
+                    result.error = "expression nested too deeply";
+                    break;
+                }
+                const Node& n = ast[id];
+                for (uint32_t i = 0; i < n.count; ++i)
+                    stack.emplace_back(ast.Kid(n, i), depth + 1);
+            }
+        }
         if (!result.ok) {
             result.ast = {};
             Node block;

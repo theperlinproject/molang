@@ -2,6 +2,7 @@
 #include <molang/gpu.hpp>
 #include <molang/molang.hpp>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdio>

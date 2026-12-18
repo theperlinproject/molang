@@ -24,7 +24,8 @@ jobs:
           - { name: linux-arm64, os: ubuntu-24.04-arm, cc: gcc, cxx: g++, type: Release, shared: OFF }
           - { name: windows-msvc-release, os: windows-latest, type: Release, shared: OFF }
           - { name: windows-msvc-shared, os: windows-latest, type: Release, shared: ON }
-          - { name: windows-clang-cl, os: windows-latest, cc: clang-cl, cxx: clang-cl, type: Release, shared: OFF }
+          # Visual Studio's bundled clang-cl; the runner's standalone LLVM can lag the STL's minimum.
+          - { name: windows-clang-cl, os: windows-latest, toolset: ClangCL, type: Release, shared: OFF }
           - { name: macos-arm64, os: macos-latest, type: Release, shared: OFF }
           - { name: macos-x64, os: macos-13, type: Release, shared: OFF }
     runs-on: ${{ matrix.os }}
@@ -35,9 +36,8 @@ jobs:
         run: |
           args=(-DCMAKE_BUILD_TYPE=${{ matrix.type }} -DMOLANG_BUILD_SHARED=${{ matrix.shared }})
           if [ -n "${{ matrix.cxx }}" ]; then args+=(-DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -G Ninja); fi
+          if [ -n "${{ matrix.toolset }}" ]; then args+=(-T ${{ matrix.toolset }}); fi
           cmake -S . -B build "${args[@]}"
-      - if: matrix.cxx == 'clang-cl'
-        uses: ilammy/msvc-dev-cmd@v1
       - name: Build
         run: cmake --build build --config ${{ matrix.type }} --parallel 4
       - name: Test
@@ -97,10 +97,19 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          clang++ -std=c++23 -O1 -g -fsanitize=fuzzer,address,undefined -DMOLANG_LIBFUZZER -Iinclude \
-            src/*.cpp src/simd/Scalar.cpp src/simd/Sse2.cpp src/simd/Sse41.cpp src/simd/Neon.cpp src/simd/Wasm.cpp \
-            -x c++ src/simd/Avx.cpp -mavx -x c++ src/simd/Avx512.cpp -mavx512f tests/fuzz.cpp -ffp-contract=off -o fuzz-molang
+      - name: Build fuzzer
+        # Instruction-set flags must apply to their own translation unit only.
+        run: |
+          common="-std=c++23 -O1 -g -fsanitize=fuzzer-no-link,address,undefined -ffp-contract=off -Iinclude"
+          mkdir -p obj
+          for f in src/*.cpp src/simd/Scalar.cpp src/simd/Sse2.cpp src/simd/Neon.cpp src/simd/Wasm.cpp; do
+            clang++ $common -c "$f" -o "obj/$(basename "$f" .cpp).o"
+          done
+          clang++ $common -msse4.1 -c src/simd/Sse41.cpp -o obj/Sse41.o
+          clang++ $common -mavx -c src/simd/Avx.cpp -o obj/Avx.o
+          clang++ $common -mavx512f -c src/simd/Avx512.cpp -o obj/Avx512.o
+          clang++ -std=c++23 -O1 -g -fsanitize=fuzzer,address,undefined -DMOLANG_LIBFUZZER -Iinclude -Itests \
+            tests/fuzz.cpp obj/*.o -o fuzz-molang
       - run: mkdir -p corpus && ./fuzz-molang -max_total_time=300 -max_len=512 corpus
 
   opencl-software:
@@ -178,7 +187,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -S . -B build -A x64 -DCMAKE_SYSTEM_NAME=WindowsStore -DCMAKE_SYSTEM_VERSION=10.0 -DMOLANG_BUILD_TESTS=OFF -DMOLANG_BUILD_BENCHMARKS=OFF
+      - shell: bash
+        run: cmake -S . -B build -A x64 "-DCMAKE_SYSTEM_NAME=WindowsStore" "-DCMAKE_SYSTEM_VERSION=10.0" -DMOLANG_BUILD_TESTS=OFF -DMOLANG_BUILD_BENCHMARKS=OFF
       - run: cmake --build build --config Release
 
   windows-arm64:

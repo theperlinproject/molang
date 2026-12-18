@@ -69,6 +69,13 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 4000; ++i)
         chain += "+v.a";
     Run(chain);
+    if (molang::Expr::Parse(chain)->Ok())
+        test::Fail("over-deep chain must be rejected rather than recursed");
+    std::string ok = "1";
+    for (int i = 0; i < 200; ++i)
+        ok += "+v.a";
+    if (!molang::Expr::Parse(ok)->Ok())
+        test::Fail("ordinary long sums must still parse");
     return test::Finish("fuzz");
 }
 #endif
