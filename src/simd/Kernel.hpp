@@ -3,12 +3,17 @@
 // translation unit includes this header inside an anonymous namespace and
 // instantiates RunTile with its vector type, so code compiled with wider
 // instruction sets never leaks into baseline code through inline functions.
-// The kernel touches only raw pointers and the extern scalar helper.
-#include "../Bytecode.hpp"
+// The kernel touches only raw pointers and out-of-line helpers. It must not
+// include headers with inline functions or templates (the library headers, the
+// standard library): an instantiation compiled with AVX-512 here can be the copy
+// the linker keeps for the whole program, which then crashes on older CPUs.
+#include <cstddef>
+#include "../OpCodes.hpp"
 
 namespace molang::detail {
     // Scalar fallback for operations without a vector form; defined in Batch.cpp.
     double KernelScalar(Op op, uint8_t aux, double a, double b, double c);
+    int OperandCount(Op op);
 }
 
 namespace {

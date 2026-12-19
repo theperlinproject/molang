@@ -41,12 +41,13 @@ if(_molang_x86)
     if(_molang_x64)
         list(APPEND MOLANG_SOURCES src/simd/Avx512.cpp)
     endif()
-    # Wider kernels are compiled for their instruction set only; they run after
-    # run-time detection. MSVC accepts the intrinsics without flags, but /arch
-    # keeps VEX encoding consistent inside those translation units.
+    # Wider kernels run only after run-time detection. Their translation units
+    # include nothing with inline functions or templates (see simd/Kernel.hpp),
+    # so code built for a wider instruction set cannot replace baseline code at
+    # link time. MSVC compiles the intrinsics without /arch, so it gets no flag
+    # at all: /arch:AVX512 there once let AVX-512 code reach CPUs without it.
     if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-        set_source_files_properties(src/simd/Avx.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
-        set_source_files_properties(src/simd/Avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+        # No per-file instruction-set flags.
     elseif(MSVC)
         set_source_files_properties(src/simd/Sse41.cpp PROPERTIES COMPILE_OPTIONS "-msse4.1")
         set_source_files_properties(src/simd/Avx.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
