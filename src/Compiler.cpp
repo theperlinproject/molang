@@ -362,9 +362,19 @@ namespace molang::detail {
                 if (simpleValue) {
                     Store(retReg, Emit(ast.Kid(root, 0)));
                 } else {
-                    for (uint32_t i = 0; i < root.count && !failed; ++i)
-                        Statement(ast.Kid(root, i));
-                    EmitConst(retReg, 0);
+                    bool terminalReturn = false;
+                    for (uint32_t i = 0; i < root.count && !failed; ++i) {
+                        const NodeId id = ast.Kid(root, i);
+                        // Fall through to Ret so an unrolled loop can use the SIMD pass.
+                        if (unrolled && i + 1 == root.count && ast[id].kind == NodeKind::Return) {
+                            Store(retReg, Emit(ast.Kid(ast[id], 0)));
+                            terminalReturn = true;
+                        } else {
+                            Statement(id);
+                        }
+                    }
+                    if (!terminalReturn)
+                        EmitConst(retReg, 0);
                 }
                 const uint16_t exit = Here();
                 for (const size_t j : returns)
@@ -501,6 +511,9 @@ namespace molang::detail {
             void Prepass(NodeId id, bool coalesceLhs) {
                 const Node& n = ast[id];
                 switch (n.kind) {
+                case NodeKind::Loop:
+                    ++loopCount;
+                    break;
                 case NodeKind::String:
                 case NodeKind::Resource:
                 case NodeKind::ArrayIndex:
@@ -1172,8 +1185,30 @@ namespace molang::detail {
 
             struct LoopFrame {
                 std::vector<size_t> breaks, continues;
-                size_t top = 0;
             };
+
+            // Only a single loop can consume the whole budget independently.
+            // Copy straight-line instructions in order, preserving every rounding step.
+            bool Unroll(const Node& count, size_t start, size_t body) {
+                if (loopCount != 1 || count.kind != NodeKind::Number)
+                    return false;
+                const auto n = std::clamp<int64_t>(math::ToInt(count.number), 0, p.maxLoop);
+                if (n <= 0 || n > p.budget || n > 16)
+                    return false;
+                const size_t expanded = (p.code.size() - body) * static_cast<size_t>(n);
+                if (expanded > 64 || start + expanded >= kNone - 1)
+                    return false;
+                for (size_t pc = body; pc < p.code.size(); ++pc)
+                    if (IsJump(p.code[pc].op))
+                        return false;
+                const std::vector<Insn> block(p.code.begin() + body, p.code.end());
+                p.code.resize(start);
+                p.code.reserve(start + expanded);
+                for (int64_t j = 0; j < n; ++j)
+                    p.code.insert(p.code.end(), block.begin(), block.end());
+                Label();
+                return true;
+            }
 
             void Statement(NodeId id) {
                 if (failed)
@@ -1212,25 +1247,30 @@ namespace molang::detail {
                     Push(Op::Jmp, 0);
                     return;
                 case NodeKind::Loop: {
+                    const size_t start = p.code.size();
                     Operand c = Emit(ast.Kid(n, 0));
                     const uint16_t count = NewReg();
                     Push(Op::LoopCount, count, Reg(c));
                     Free(c);
-                    const uint16_t i = NewReg();
-                    EmitConst(i, 0);
-                    const uint16_t cond = NewReg();
                     loops.push_back({});
-                    const uint16_t top = Label();
-                    loops.back().top = top;
-                    Push(Op::Lt, cond, i, count);
                     const size_t exitJump = p.code.size();
-                    Push(Op::Jz, 0, 0, cond);
+                    Push(Op::Jz, 0, 0, count);
+                    const uint16_t top = Label();
                     Push(Op::Tick, 0);
+                    const size_t bodyStart = p.code.size();
                     Operand body = Emit(ast.Kid(n, 1));
                     Free(body);
+                    if (failed)
+                        return;
+                    if (Unroll(ast[ast.Kid(n, 0)], start, bodyStart)) {
+                        unrolled = true;
+                        loops.pop_back();
+                        freeRegs.push_back(count);
+                        return;
+                    }
                     const uint16_t next = Label();
-                    Push(Op::AddK, i, i, Konst(1));
-                    Push(Op::Jmp, 0, static_cast<uint16_t>(loops.back().top));
+                    Push(Op::AddK, count, count, Konst(-1));
+                    Push(Op::Jnz, 0, top, count);
                     const uint16_t end = Label();
                     p.code[exitJump].a = end;
                     for (size_t b : loops.back().breaks)
@@ -1239,8 +1279,6 @@ namespace molang::detail {
                         p.code[c2].a = next;
                     loops.pop_back();
                     freeRegs.push_back(count);
-                    freeRegs.push_back(i);
-                    freeRegs.push_back(cond);
                     return;
                 }
                 default: {
@@ -1260,6 +1298,8 @@ namespace molang::detail {
             std::vector<uint16_t> freeRegs;
             std::vector<size_t> returns;
             std::vector<LoopFrame> loops;
+            size_t loopCount = 0;
+            bool unrolled = false;
             uint16_t nextReg = 0;
             uint16_t retReg = 0;
             uint16_t lastLabel = 0;
@@ -1779,7 +1819,7 @@ namespace molang::detail {
             if (batch->jumpFree) {
                 OptimizeStraightLine(*batch);
                 c->kernel = Lower(*batch);
-                c->gpuEligible = GpuOps(*c->kernel);
+                c->gpuEligible = !c->traits.loops && GpuOps(*c->kernel);
             }
             c->signature = std::move(signature);
             c->hasSignature = true;

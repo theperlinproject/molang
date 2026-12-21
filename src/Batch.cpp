@@ -30,6 +30,16 @@ namespace molang::detail {
     void RunTileWasm(const Insn*, size_t, const double*, double* const*, size_t);
 #endif
 
+    void KernelTrig(Op op, const double* input, double* output, size_t n) {
+        if (op == Op::Sin) {
+            for (size_t j = 0; j < n; ++j)
+                output[j] = math::Sin(input[j]);
+        } else {
+            for (size_t j = 0; j < n; ++j)
+                output[j] = math::Cos(input[j]);
+        }
+    }
+
     double KernelScalar(Op op, uint8_t aux, double a, double b, double c) {
         using namespace math;
         switch (op) {

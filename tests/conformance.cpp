@@ -168,6 +168,19 @@ namespace {
         Expect("t.s = 0; for_each(t.e, q.list, { t.s = t.s + t.e; }); return t.s;", 6);
         Expect("t.s = 0; for_each(t.e, q.list, { t.s = t.s + t.e; (t.e == 2) ? { break; }; }); return t.s;", 3);
         Expect("t.n = 0; for_each(t.e, 5, { t.n = t.n + 1; }); return t.n;", 0);
+        // A short constant loop must keep each rounding step and respect both limits.
+        Expect("t.s = 0; loop(8, { t.s = t.s + v.a * 0.5; }); return t.s;", 0.39999999999999997,
+               [](auto& s) { s.variables["a"] = Value::Num(0.1); });
+        for (int budget : {2, 3, 4}) {
+            molang::CompileOptions options;
+            options.maxLoopIterations = 3;
+            options.maxTotalIterations = budget;
+            auto e = molang::Expr::Parse("v.n = 0; loop(8, { v.n = v.n + 1; }); return v.n;", options);
+            molang::Scope scope;
+            const double expected = budget < 3 ? 0 : 3;
+            if (e->Number(scope) != expected || scope.variables["n"].n != std::min(budget, 3))
+                Fail("constant loop budget or output");
+        }
         // The total iteration budget stops runaway nesting.
         Expect("t.c = 0; loop(1024, { loop(1024, { loop(1024, { t.c = t.c + 1; }); }); }); return t.c;", 0);
     }

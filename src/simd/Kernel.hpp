@@ -13,6 +13,7 @@
 namespace molang::detail {
     // Scalar fallback for operations without a vector form; defined in Batch.cpp.
     double KernelScalar(Op op, uint8_t aux, double a, double b, double c);
+    void KernelTrig(Op op, const double* input, double* output, size_t n);
     int OperandCount(Op op);
 }
 
@@ -57,6 +58,10 @@ namespace {
     }                                                                                                              \
     break
             switch (in.op) {
+            case Op::Sin:
+            case Op::Cos:
+                molang::detail::KernelTrig(in.op, a, d, n);
+                break;
             case Op::Neg:
                 MOLANG_LOOP(V::bxor(x, sign));
             case Op::Not:

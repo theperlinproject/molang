@@ -165,7 +165,7 @@ namespace molang {
 
     bool Expr::HasJit() const {
         const auto& c = *impl;
-        if (!c.kernel || !detail::JitAvailable())
+        if (!c.kernel || c.traits.loops || !detail::JitAvailable())
             return false;
         std::call_once(c.jitOnce, [&] {
             c.jit = detail::CompileJit(*c.kernel);
