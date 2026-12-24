@@ -40,7 +40,8 @@ double value = expr->Number(scope);
 Compiled expressions are immutable and thread-safe; `Expr::Parse` deduplicates them
 through a bounded process-wide cache. Hot host code should set variables by symbol
 (`variables.SetNumber(molang::Intern("speed"), 2)`) and may override
-`Host::QueryNumber` to answer numeric queries without building `Value`s.
+`Host::QueryNumber` to answer numeric queries without building `Value`s and
+`Host::QueryById` to find a query by its symbol instead of its name.
 
 ### Batches
 
