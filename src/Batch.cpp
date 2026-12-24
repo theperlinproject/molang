@@ -147,7 +147,7 @@ namespace molang::detail {
 
         void Execute(TileFn fn, const KernelProgram& k, const BatchColumns& columns, std::span<double> result,
                      size_t begin, size_t end) {
-            const size_t tile = TileSize(k);
+            const size_t tile = std::min(TileSize(k), (end - begin + kPad - 1) & ~(kPad - 1));
             const size_t constants = k.constants.size();
             const size_t buffers = constants + k.scratch;
             double* base = scratch.Aligned(buffers * tile + k.inputs * tile);

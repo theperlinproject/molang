@@ -294,7 +294,7 @@ namespace molang {
         if (n == 0)
             return true;
         const bool stats = detail::StatisticsEnabled();
-        const auto start = std::chrono::steady_clock::now();
+        const auto start = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         CountStat(&Statistics::batchCalls, 1);
         CountStat(&Statistics::batchLanes, n);
         const auto done = [&](uint64_t Statistics::* field) {
@@ -369,7 +369,8 @@ namespace molang {
         const int decision = c.jitDecision.load(std::memory_order_relaxed);
         const bool hot = decision >= 0 && n >= kJitMinLanes &&
                          (c.jitReady.load(std::memory_order_acquire) || seen >= kJitHotLanes);
-        const auto t = std::chrono::steady_clock::now();
+        const bool timed = measure || (hot && decision == 0);
+        const auto t = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (hot && HasJit()) {
             const bool trial = decision == 0;
             const uint32_t round = trial ? c.jitTrials.fetch_add(1, std::memory_order_relaxed) : 0;
