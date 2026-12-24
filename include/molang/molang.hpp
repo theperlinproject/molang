@@ -250,9 +250,11 @@ namespace molang {
         virtual bool Query(const std::string& name, const Args& args, Value& out);
         // Same result as Query; `code` is ResolveQuery(name).
         virtual bool QueryFast(QueryCode code, const std::string& name, const Args& args, Value& out);
+        // Same result as Query, for hosts that resolve names once. The default calls QueryFast.
+        virtual bool QueryById(Symbol query, QueryCode code, const Args& args, Value& out);
         // Numeric fast path used by compiled programs. Return Other when the
         // result is not a number; the expression then reruns on the reference
-        // interpreter before any state is committed. The default calls QueryFast.
+        // interpreter before any state is committed. The default calls QueryById.
         enum class Status : uint8_t { Missing, Number, Other };
         virtual Status QueryNumber(Symbol query, QueryCode code, std::span<const double> args, double& out);
         // Whether a no-argument query may change between evaluations sharing

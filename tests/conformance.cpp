@@ -213,6 +213,10 @@ namespace {
         ExpectString("1 ? 'a' : 'b'", "a");
         ExpectString("c.label", "main_hand");
         Expect("v.name = 'x'; return v.name == 'x';", 1);
+        Expect("q.test('x') + 1", 18);
+        Expect("v.a = q.test('x', 2); v.b = v.a; v.a = 3; return v.a + v.b;", 20);
+        ExpectString("q.name('x')", "steve");
+        Expect("v.a = q.name('x'); return v.a == 'steve';", 1);
         // VM falls back to the interpreter for string-valued variables.
         Expect("v.s + 1", 1, [](auto& s) { s.variables["s"] = Value::Str("a"); });
         Expect("v.s == v.t", 0, [](auto& s) {
@@ -369,6 +373,32 @@ namespace {
             Fail("equivalent expressions were not deduplicated");
     }
 
+    // A host that resolves query names once sees the arguments of the text.
+    void QueriesById() {
+        struct ById final : molang::Host {
+            molang::Symbol known = molang::Intern("length");
+            bool QueryById(molang::Symbol id, molang::QueryCode, const molang::Args& args, Value& out) override {
+                if (id != known)
+                    return false;
+                out = Value::Num(0);
+                for (const Value& arg : args)
+                    out.n += arg.isString ? static_cast<double>(arg.s.size()) : arg.n;
+                return true;
+            }
+        } host;
+        for (const auto& [text, expected] : {std::pair{"q.length", 0.0},
+                                             {"q.length(2, 3)", 5.0},
+                                             {"q.length('four', 3)", 7.0},
+                                             {"q.length('four') == 4 ? 'yes' : 'no'", 0.0},
+                                             {"q.other('four') + 1", 1.0}}) {
+            molang::Scope s;
+            s.host = &host;
+            auto e = molang::Expr::Parse(text);
+            if (!Same(e->Number(s), expected) || !Same(e->NumberInterpreted(s), expected))
+                Fail(std::string("query by symbol differs for '") + text + "'");
+        }
+    }
+
     void Invalid() {
         ExpectInvalid("1 +");
         ExpectInvalid("(1");
@@ -415,6 +445,7 @@ int main() {
     FloatingPoint();
     Random();
     Caching();
+    QueriesById();
     Invalid();
     Traits();
     return Finish("conformance");

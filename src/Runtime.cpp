@@ -417,13 +417,17 @@ namespace molang {
         return Query(name, args, out);
     }
 
+    bool Host::QueryById(Symbol query, QueryCode code, const Args& args, Value& out) {
+        return QueryFast(code, SymbolName(query), args, out);
+    }
+
     Host::Status Host::QueryNumber(Symbol query, QueryCode code, std::span<const double> args, double& out) {
         Args values;
         values.reserve(args.size());
         for (double a : args)
             values.push_back(Value::Num(a));
         Value result;
-        if (!QueryFast(code, SymbolName(query), values, result))
+        if (!QueryById(query, code, values, result))
             return Status::Missing;
         if (!result.IsNumber())
             return Status::Other;

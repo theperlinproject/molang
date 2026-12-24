@@ -9,21 +9,21 @@ namespace molang::detail {
         public:
             Interpreter(const Compiled& c, Scope& s) : ast(c.ast), s(s), budget(c.options.maxTotalIterations) {
                 maxLoop = std::max(0, c.options.maxLoopIterations);
-                stateTime = Intern("state_time");
-                keyFrameLerp = Intern("key_frame_lerp_time");
             }
 
             Value Run() {
                 const Node& root = ast[ast.root];
                 if (!ast.complex && root.count == 1 && IsValue(ast.Kid(root, 0))) {
                     Value v = Eval(ast.Kid(root, 0));
-                    return aborted ? Value::Num(0) : v;
+                    if (aborted)
+                        return Value::Num(0);
+                    return v;
                 }
                 for (uint32_t i = 0; i < root.count && !Stopped(); ++i)
                     Exec(ast.Kid(root, i));
                 if (aborted || !returned)
                     return Value::Num(0);
-                return ret;
+                return std::move(ret);
             }
 
         private:
@@ -69,24 +69,27 @@ namespace molang::detail {
 
             Value Query(const Node& n, Host* host) {
                 if (n.count == 0 && host == s.host) {
-                    if (n.symbol == stateTime)
+                    if (n.symbol == StateTimeSymbol())
                         return Value::Num(s.stateTime);
-                    if (n.symbol == keyFrameLerp)
+                    if (n.symbol == KeyFrameLerpSymbol())
                         return Value::Num(s.keyFrameLerpTime);
                 }
-                Args args;
-                args.reserve(n.count);
-                for (uint32_t i = 0; i < n.count; ++i)
-                    args.push_back(Eval(ast.Kid(n, i)));
+                Args made;
+                if (!n.literalArgs) {
+                    made.reserve(n.count);
+                    for (uint32_t i = 0; i < n.count; ++i)
+                        made.push_back(Eval(ast.Kid(n, i)));
+                }
+                const Args& args = n.literalArgs ? ast.literalArgs[n.literalArgs - 1] : made;
                 if (!host)
                     return Value::Num(0);
-                const std::string& name = SymbolName(n.symbol);
-                const bool cache = host == s.host && s.cacheQueries && n.count == 0 && !host->Volatile(name);
+                const bool cache =
+                    host == s.host && s.cacheQueries && n.count == 0 && !host->Volatile(SymbolName(n.symbol));
                 if (cache)
                     if (const Value* v = s.queryCache.Find(n.symbol))
                         return *v;
                 Value out;
-                if (!host->QueryFast(n.query, name, args, out))
+                if (!host->QueryById(n.symbol, n.query, args, out))
                     out = Value::Num(0);
                 if (cache)
                     s.queryCache.Store(n.symbol, out);
@@ -94,7 +97,7 @@ namespace molang::detail {
             }
 
             bool Context(const Node& n, Value& out) {
-                if (n.symbol == stateTime) {
+                if (n.symbol == StateTimeSymbol()) {
                     out = Value::Num(s.stateTime);
                     return true;
                 }
@@ -103,22 +106,34 @@ namespace molang::detail {
                 return s.host->Context(SymbolName(n.symbol), out);
             }
 
+            // Whether a node names a variable, a temporary or a member of one.
+            bool Stored(NodeId id) const {
+                while (ast[id].kind == NodeKind::Member)
+                    id = ast.Kid(ast[id], 0);
+                return ast[id].kind == NodeKind::Variable || ast[id].kind == NodeKind::Temp;
+            }
+
+            // The value of a stored node, or null when it is missing.
+            const Value* Find(NodeId id) {
+                const Node& n = ast[id];
+                if (n.kind == NodeKind::Variable)
+                    return s.FindVariable(n.symbol);
+                if (n.kind == NodeKind::Temp)
+                    return FindTemp(n.symbol);
+                const Value* base = Find(ast.Kid(n, 0));
+                return base ? base->Member(n.symbol) : nullptr;
+            }
+
             // Resolves a value, reporting whether it exists (for ??).
             bool Resolve(NodeId id, Value& out) {
+                if (Stored(id)) {
+                    const Value* v = Find(id);
+                    if (v)
+                        out = *v;
+                    return v != nullptr;
+                }
                 const Node& n = ast[id];
                 switch (n.kind) {
-                case NodeKind::Variable:
-                    if (const Value* v = s.FindVariable(n.symbol)) {
-                        out = *v;
-                        return true;
-                    }
-                    return false;
-                case NodeKind::Temp:
-                    if (const Value* v = FindTemp(n.symbol)) {
-                        out = *v;
-                        return true;
-                    }
-                    return false;
                 case NodeKind::Context:
                     return Context(n, out);
                 case NodeKind::Member: {
@@ -197,112 +212,180 @@ namespace molang::detail {
                 return &values[static_cast<size_t>(i % static_cast<int64_t>(values.size()))];
             }
 
+            // Nodes that always give a number and never a missing value.
+            static bool Arithmetic(NodeKind kind) {
+                switch (kind) {
+                case NodeKind::Number:
+                case NodeKind::This:
+                case NodeKind::Unary:
+                case NodeKind::Binary:
+                case NodeKind::And:
+                case NodeKind::Or:
+                case NodeKind::Math:
+                    return true;
+                default:
+                    return false;
+                }
+            }
+
+            bool Same(NodeId left, NodeId right) {
+                const Node& r = ast[right];
+                if (Arithmetic(ast[left].kind) && Arithmetic(r.kind)) {
+                    const double l = Number(left);
+                    return l == Number(right);
+                }
+                const bool text = r.kind == NodeKind::String || r.kind == NodeKind::Resource;
+                // Nothing on the right may change a value that is read in place on the left.
+                const bool fixed = text || r.kind == NodeKind::Number || Stored(right);
+                const Value* l = nullptr;
+                Value made;
+                if (fixed && Stored(left)) {
+                    l = Find(left);
+                } else {
+                    made = Eval(left);
+                }
+                if (!l)
+                    l = &made;
+                if (text && !Stopped())
+                    return l->isString && l->s == ast.strings[r.text];
+                if (r.kind == NodeKind::Number && !Stopped())
+                    return l->IsNumber() && l->n == r.number;
+                return Equal(*l, Eval(right));
+            }
+
+            double Compute(const Node& n) {
+                const NodeId left = ast.Kid(n, 0), right = ast.Kid(n, 1);
+                const auto op = static_cast<BinaryOp>(n.op);
+                if (op == BinaryOp::Eq || op == BinaryOp::Ne)
+                    return Same(left, right) == (op == BinaryOp::Eq) ? 1.0 : 0.0;
+                const double l = Number(left);
+                const double r = Number(right);
+                switch (op) {
+                case BinaryOp::Add:
+                    return l + r;
+                case BinaryOp::Sub:
+                    return l - r;
+                case BinaryOp::Mul:
+                    return l * r;
+                case BinaryOp::Div:
+                    return math::Div(l, r);
+                case BinaryOp::Lt:
+                    return l < r ? 1.0 : 0.0;
+                case BinaryOp::Gt:
+                    return l > r ? 1.0 : 0.0;
+                case BinaryOp::Le:
+                    return l <= r ? 1.0 : 0.0;
+                default:
+                    return l >= r ? 1.0 : 0.0;
+                }
+            }
+
+            // Eval(id).n without building the value.
+            double Number(NodeId id) {
+                if (Stopped())
+                    return 0;
+                const Node& n = ast[id];
+                switch (n.kind) {
+                case NodeKind::Number:
+                    return n.number;
+                case NodeKind::This:
+                    return s.thisValue;
+                case NodeKind::Unary:
+                    if (static_cast<UnaryOp>(n.op) == UnaryOp::Neg)
+                        return -Number(ast.Kid(n, 0));
+                    return Truthy(ast.Kid(n, 0)) ? 0.0 : 1.0;
+                case NodeKind::Binary:
+                    return Compute(n);
+                case NodeKind::And:
+                    return Truthy(ast.Kid(n, 0)) && Truthy(ast.Kid(n, 1)) ? 1.0 : 0.0;
+                case NodeKind::Or:
+                    return Truthy(ast.Kid(n, 0)) || Truthy(ast.Kid(n, 1)) ? 1.0 : 0.0;
+                case NodeKind::Math:
+                    return Math(n);
+                case NodeKind::Ternary:
+                    return Number(ast.Kid(n, Truthy(ast.Kid(n, 0)) ? 1 : 2));
+                case NodeKind::Conditional:
+                    return Truthy(ast.Kid(n, 0)) ? Number(ast.Kid(n, 1)) : 0.0;
+                default:
+                    if (Stored(id)) {
+                        const Value* v = Find(id);
+                        return v ? v->n : 0.0;
+                    }
+                    return Eval(id).n;
+                }
+            }
+
+            // Eval(id).Truthy() without building the value.
+            bool Truthy(NodeId id) {
+                if (Stopped())
+                    return false;
+                const Node& n = ast[id];
+                if (Arithmetic(n.kind))
+                    return Number(id) != 0;
+                if (n.kind == NodeKind::Ternary)
+                    return Truthy(ast.Kid(n, Truthy(ast.Kid(n, 0)) ? 1 : 2));
+                if (n.kind == NodeKind::Conditional)
+                    return Truthy(ast.Kid(n, 0)) && Truthy(ast.Kid(n, 1));
+                if (Stored(id)) {
+                    const Value* v = Find(id);
+                    return v && v->Truthy();
+                }
+                return Eval(id).Truthy();
+            }
+
             Value Eval(NodeId id) {
                 if (Stopped())
                     return Value::Num(0);
                 const Node& n = ast[id];
+                if (Arithmetic(n.kind))
+                    return Value::Num(Number(id));
                 switch (n.kind) {
-                case NodeKind::Number:
-                    return Value::Num(n.number);
                 case NodeKind::String:
-                    return Value::Str(ast.strings[n.text]);
                 case NodeKind::Resource:
                     return Value::Str(ast.strings[n.text]);
                 case NodeKind::Unknown:
                     return Value::Num(0);
-                case NodeKind::Variable: {
-                    const Value* v = s.FindVariable(n.symbol);
-                    return v ? *v : Value::Num(0);
-                }
-                case NodeKind::Temp: {
-                    const Value* v = FindTemp(n.symbol);
-                    return v ? *v : Value::Num(0);
-                }
                 case NodeKind::Context: {
                     Value out;
-                    return Context(n, out) ? out : Value::Num(0);
+                    if (!Context(n, out))
+                        return Value::Num(0);
+                    return out;
                 }
                 case NodeKind::Query:
                     return Query(n, s.host);
-                case NodeKind::This:
-                    return Value::Num(s.thisValue);
-                case NodeKind::Member: {
-                    Value out;
-                    return Resolve(id, out) ? out : Value::Num(0);
-                }
+                case NodeKind::Variable:
+                case NodeKind::Temp:
+                case NodeKind::Member:
                 case NodeKind::Arrow: {
                     Value out;
-                    return Resolve(id, out) ? out : Value::Num(0);
+                    if (!Resolve(id, out))
+                        return Value::Num(0);
+                    return out;
                 }
                 case NodeKind::ArrayIndex: {
                     if (n.count == 1) {
-                        const double index = Eval(ast.Kid(n, 0)).n;
+                        const double index = Number(ast.Kid(n, 0));
                         const auto* values = s.FindArray(SymbolName(n.symbol));
                         const Value* v = values ? Element(*values, index) : nullptr;
                         return v ? *v : Value::Num(0);
                     }
                     const Value base = Eval(ast.Kid(n, 0));
-                    const double index = Eval(ast.Kid(n, 1)).n;
+                    const double index = Number(ast.Kid(n, 1));
                     if (base.object && base.object->array)
                         if (const Value* v = Element(base.object->elements, index))
                             return *v;
                     return Value::Num(0);
                 }
-                case NodeKind::Unary: {
-                    const Value v = Eval(ast.Kid(n, 0));
-                    if (static_cast<UnaryOp>(n.op) == UnaryOp::Neg)
-                        return Value::Num(-v.n);
-                    return Value::Num(v.Truthy() ? 0.0 : 1.0);
-                }
-                case NodeKind::Binary: {
-                    const Value l = Eval(ast.Kid(n, 0));
-                    const Value r = Eval(ast.Kid(n, 1));
-                    switch (static_cast<BinaryOp>(n.op)) {
-                    case BinaryOp::Add:
-                        return Value::Num(l.n + r.n);
-                    case BinaryOp::Sub:
-                        return Value::Num(l.n - r.n);
-                    case BinaryOp::Mul:
-                        return Value::Num(l.n * r.n);
-                    case BinaryOp::Div:
-                        return Value::Num(math::Div(l.n, r.n));
-                    case BinaryOp::Lt:
-                        return Value::Num(l.n < r.n ? 1.0 : 0.0);
-                    case BinaryOp::Gt:
-                        return Value::Num(l.n > r.n ? 1.0 : 0.0);
-                    case BinaryOp::Le:
-                        return Value::Num(l.n <= r.n ? 1.0 : 0.0);
-                    case BinaryOp::Ge:
-                        return Value::Num(l.n >= r.n ? 1.0 : 0.0);
-                    case BinaryOp::Eq:
-                        return Value::Num(Equal(l, r) ? 1.0 : 0.0);
-                    case BinaryOp::Ne:
-                        return Value::Num(Equal(l, r) ? 0.0 : 1.0);
-                    }
-                    return Value::Num(0);
-                }
-                case NodeKind::And: {
-                    if (!Eval(ast.Kid(n, 0)).Truthy())
-                        return Value::Num(0);
-                    return Value::Num(Eval(ast.Kid(n, 1)).Truthy() ? 1.0 : 0.0);
-                }
-                case NodeKind::Or: {
-                    if (Eval(ast.Kid(n, 0)).Truthy())
-                        return Value::Num(1);
-                    return Value::Num(Eval(ast.Kid(n, 1)).Truthy() ? 1.0 : 0.0);
-                }
                 case NodeKind::Ternary:
-                    return Eval(ast.Kid(n, 0)).Truthy() ? Eval(ast.Kid(n, 1)) : Eval(ast.Kid(n, 2));
+                    return Eval(ast.Kid(n, Truthy(ast.Kid(n, 0)) ? 1 : 2));
                 case NodeKind::Conditional:
-                    return Eval(ast.Kid(n, 0)).Truthy() ? Eval(ast.Kid(n, 1)) : Value::Num(0);
+                    return Truthy(ast.Kid(n, 0)) ? Eval(ast.Kid(n, 1)) : Value::Num(0);
                 case NodeKind::Coalesce: {
                     Value v;
                     if (Resolve(ast.Kid(n, 0), v))
                         return v;
                     return Eval(ast.Kid(n, 1));
                 }
-                case NodeKind::Math:
-                    return Value::Num(Math(n));
                 case NodeKind::Block:
                     for (uint32_t i = 0; i < n.count && !Stopped(); ++i)
                         Exec(ast.Kid(n, i));
@@ -316,7 +399,7 @@ namespace molang::detail {
             double Math(const Node& n) {
                 double a[4] = {0, 0, 0, 0};
                 for (uint32_t i = 0; i < n.count; ++i) {
-                    const double v = Eval(ast.Kid(n, i)).n;
+                    const double v = Number(ast.Kid(n, i));
                     if (i < 4)
                         a[i] = v;
                 }
@@ -451,7 +534,7 @@ namespace molang::detail {
                         continued = true;
                     return;
                 case NodeKind::Loop: {
-                    const int64_t count = std::clamp<int64_t>(math::ToInt(Eval(ast.Kid(n, 0)).n), 0, maxLoop);
+                    const int64_t count = std::clamp<int64_t>(math::ToInt(Number(ast.Kid(n, 0))), 0, maxLoop);
                     ++loopDepth;
                     for (int64_t i = 0; i < count && !returned && !aborted; ++i) {
                         if (!Tick())
@@ -501,7 +584,6 @@ namespace molang::detail {
             int64_t maxLoop;
             int loopDepth = 0;
             bool returned = false, broke = false, continued = false, aborted = false;
-            Symbol stateTime, keyFrameLerp;
         };
     }
 

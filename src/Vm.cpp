@@ -292,6 +292,17 @@ namespace molang::detail {
                             r[i.d] = v->n;
                             break;
                         }
+                    if (q.literal) {
+                        Value out;
+                        if (!s.host->QueryById(q.id, q.code, *q.literal, out)) {
+                            r[i.d] = 0;
+                            break;
+                        }
+                        if (!out.IsNumber())
+                            return Status::Bailout;
+                        r[i.d] = out.n;
+                        break;
+                    }
                     double out = 0;
                     switch (s.host->QueryNumber(q.id, q.code, std::span<const double>(r + i.b, q.argc), out)) {
                     case Host::Status::Missing:

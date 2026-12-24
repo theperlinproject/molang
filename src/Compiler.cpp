@@ -277,7 +277,7 @@ namespace molang::detail {
                     break;
                 case NodeKind::Query:
                     t.readsQueries = true;
-                    if (n.symbol == stateTime || n.symbol == keyFrameLerp)
+                    if (n.symbol == StateTimeSymbol() || n.symbol == KeyFrameLerpSymbol())
                         t.readsAnimationState = true;
                     break;
                 case NodeKind::Context:
@@ -321,9 +321,6 @@ namespace molang::detail {
                     Collect(ast.Kid(n, i), t);
             }
 
-            Symbol stateTime = Intern("state_time");
-            Symbol keyFrameLerp = Intern("key_frame_lerp_time");
-
         private:
             Ast& ast;
             int loopDepth = 0;
@@ -347,8 +344,6 @@ namespace molang::detail {
                 : ast(ast), p(p), batch(batch), signature(signature) {
                 p.maxLoop = std::max(0, options.maxLoopIterations);
                 p.budget = options.maxTotalIterations;
-                stateTime = Intern("state_time");
-                keyFrameLerp = Intern("key_frame_lerp_time");
             }
 
             bool Run() {
@@ -508,6 +503,11 @@ namespace molang::detail {
                 return static_cast<int>(signature->inputs.size() - 1);
             }
 
+            // Whether a query only takes literals and one of them is a string.
+            bool TextArgs(const Node& n) const {
+                return n.literalArgs && std::ranges::any_of(ast.literalArgs[n.literalArgs - 1], &Value::isString);
+            }
+
             void Prepass(NodeId id, bool coalesceLhs) {
                 const Node& n = ast[id];
                 switch (n.kind) {
@@ -549,6 +549,8 @@ namespace molang::detail {
                         failed = true;
                     break;
                 case NodeKind::Query:
+                    if (!batch && TextArgs(n))
+                        return;
                     if (batch)
                         for (uint32_t i = 0; i < n.count; ++i)
                             if (ast[ast.Kid(n, i)].kind != NodeKind::Number)
@@ -715,7 +717,7 @@ namespace molang::detail {
                     return {Temp(n.symbol).reg, false, false, 0};
                 case NodeKind::Context: {
                     const uint16_t r = NewReg();
-                    if (n.symbol == stateTime)
+                    if (n.symbol == StateTimeSymbol())
                         Push(batch ? Op::Input : Op::StateTime, r,
                              batch ? static_cast<uint16_t>(SignatureInput(BatchInput::Kind::StateTime, NoSymbol))
                                    : uint16_t{0});
@@ -777,14 +779,14 @@ namespace molang::detail {
 
             Operand EmitQuery(const Node& n) {
                 const uint16_t r = NewReg();
-                if (n.symbol == stateTime && n.count == 0) {
+                if (n.symbol == StateTimeSymbol() && n.count == 0) {
                     if (batch)
                         Push(Op::Input, r, static_cast<uint16_t>(SignatureInput(BatchInput::Kind::StateTime, NoSymbol)));
                     else
                         Push(Op::StateTime, r);
                     return Owned(r);
                 }
-                if (n.symbol == keyFrameLerp && n.count == 0) {
+                if (n.symbol == KeyFrameLerpSymbol() && n.count == 0) {
                     if (batch)
                         Push(Op::Input, r,
                              static_cast<uint16_t>(SignatureInput(BatchInput::Kind::KeyFrameLerpTime, NoSymbol)));
@@ -803,6 +805,12 @@ namespace molang::detail {
                     failed = true;
                     return Owned(r);
                 }
+                if (TextArgs(n)) {
+                    Push(Op::Query, r, static_cast<uint16_t>(p.queries.size()));
+                    p.queries.push_back({n.symbol, n.query, static_cast<uint8_t>(n.count),
+                                         &ast.literalArgs[n.literalArgs - 1]});
+                    return Owned(r);
+                }
                 // Arguments occupy consecutive fresh registers.
                 std::vector<Operand> args;
                 for (uint32_t i = 0; i < n.count; ++i)
@@ -817,7 +825,7 @@ namespace molang::detail {
                     Store(slot, args[i]);
                 }
                 Push(Op::Query, r, static_cast<uint16_t>(p.queries.size()), base, 0, static_cast<uint8_t>(n.count));
-                p.queries.push_back({n.symbol, n.query, static_cast<uint8_t>(n.count)});
+                p.queries.push_back({n.symbol, n.query, static_cast<uint8_t>(n.count), nullptr});
                 return Owned(r);
             }
 
@@ -1304,7 +1312,6 @@ namespace molang::detail {
             uint16_t retReg = 0;
             uint16_t lastLabel = 0;
             bool failed = false;
-            Symbol stateTime, keyFrameLerp;
         };
 
         // ---------------------------------------------------------------
@@ -1479,6 +1486,40 @@ namespace molang::detail {
                 }
                 ++pc;
             }
+        }
+
+        // Drops results that a jump-free program never reads. Host calls and variable reads stay.
+        void RemoveDeadCode(Program& p) {
+            if (std::ranges::any_of(p.code, [](const Insn& i) { return IsJump(i.op); }))
+                return;
+            if (p.code.size() > 1) {
+                const Insn last = p.code[p.code.size() - 2];
+                if (last.op == Op::Move && last.d == p.code.back().a)
+                    p.code.back().a = last.a;
+            }
+            std::vector<bool> live(p.registers, false);
+            live[p.code.back().a] = true;
+            for (const auto& o : p.outputs)
+                live[o.reg] = live[o.flag] = true;
+            std::vector<Insn> kept{p.code.back()};
+            for (size_t pc = p.code.size() - 1; pc-- > 0;) {
+                const Insn& i = p.code[pc];
+                if (i.op != Op::Tick) {
+                    if (!live[i.d] && (i.op == Op::Const || IsPureArith(i.op)))
+                        continue;
+                    live[i.d] = false;
+                }
+                const int n = OperandCount(i.op);
+                const uint16_t ops[3] = {i.a, i.b, i.c};
+                for (int k = 0; k < n; ++k)
+                    live[ops[k]] = true;
+                if (i.op == Op::Query)
+                    for (int k = 0; k < i.aux; ++k)
+                        live[static_cast<size_t>(i.b) + static_cast<size_t>(k)] = true;
+                kept.push_back(i);
+            }
+            std::reverse(kept.begin(), kept.end());
+            p.code = std::move(kept);
         }
 
         // Value numbering, dead-code elimination and register allocation for
@@ -1669,6 +1710,29 @@ namespace molang::detail {
                     return false;
             return true;
         }
+
+        // Builds the arguments of queries that only take literals once.
+        void PrepareLiteralArgs(Ast& ast) {
+            for (Node& n : ast.nodes) {
+                if (n.kind != NodeKind::Query || !n.count)
+                    continue;
+                Args args;
+                args.reserve(n.count);
+                for (uint32_t i = 0; i < n.count; ++i) {
+                    const Node& arg = ast[ast.Kid(n, i)];
+                    if (arg.kind == NodeKind::Number)
+                        args.push_back(Value::Num(arg.number));
+                    else if (arg.kind == NodeKind::String || arg.kind == NodeKind::Resource)
+                        args.push_back(Value::Str(ast.strings[arg.text]));
+                    else
+                        break;
+                }
+                if (args.size() != n.count)
+                    continue;
+                ast.literalArgs.push_back(std::move(args));
+                n.literalArgs = static_cast<uint32_t>(ast.literalArgs.size());
+            }
+        }
     }
 
     int OperandCount(Op op) {
@@ -1799,11 +1863,17 @@ namespace molang::detail {
             c->traits.returnsString = c->traits.strings;
         }
 
+        PrepareLiteralArgs(c->ast);
         auto scalar = std::make_unique<Program>();
         if (Emitter(c->ast, *scalar, false, options, nullptr).Run()) {
             FoldConstants(*scalar);
             RemoveTrivialJumps(*scalar);
+            RemoveDeadCode(*scalar);
             c->scalar = std::move(scalar);
+        } else if (!c->ast.complex && root.count == 1) {
+            const Node& value = c->ast[c->ast.Kid(root, 0)];
+            if (value.kind == NodeKind::String || value.kind == NodeKind::Resource)
+                c->literal = std::make_unique<const Value>(Value::Str(c->ast.strings[value.text]));
         }
         auto batch = std::make_unique<Program>();
         BatchSignature signature;

@@ -26,6 +26,15 @@ namespace molang::detail {
     inline bool IsPureArith(Op op) {
         return (op >= Op::Neg && op <= Op::Ease) || op == Op::Move;
     }
+    inline Symbol StateTimeSymbol() {
+        static const Symbol symbol = Intern("state_time");
+        return symbol;
+    }
+    inline Symbol KeyFrameLerpSymbol() {
+        static const Symbol symbol = Intern("key_frame_lerp_time");
+        return symbol;
+    }
+
     int OperandCount(Op op);
     const char* OpName(Op op);
 
@@ -33,6 +42,7 @@ namespace molang::detail {
         Symbol id = NoSymbol;
         QueryCode code = QueryCode::Unknown;
         uint8_t argc = 0;
+        const Args* literal = nullptr; // arguments with strings, owned by the syntax tree
     };
 
     struct Program {
@@ -83,6 +93,7 @@ namespace molang::detail {
         Traits traits;
         bool constant = false;
         double constantValue = 0;
+        std::unique_ptr<const Value> literal; // the whole expression is one string
         CompileOptions options;
         std::unique_ptr<Program> scalar;
         std::unique_ptr<Program> batch;

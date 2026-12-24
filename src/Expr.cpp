@@ -216,6 +216,8 @@ namespace molang {
             }
             CountStat(&Statistics::fallbacks, 1);
         }
+        if (c.literal)
+            return *c.literal;
         return EvalReference(scope);
     }
 

@@ -96,12 +96,14 @@ namespace molang::detail {
         Symbol symbol = NoSymbol; // name, member or array name
         QueryCode query = QueryCode::Unknown;
         uint32_t text = 0; // index into Ast::strings for String/Resource nodes
+        uint32_t literalArgs = 0; // Query nodes: 1 + index into Ast::literalArgs
     };
 
     struct Ast {
         std::vector<Node> nodes;
         std::vector<NodeId> kids;
         std::vector<std::string> strings;
+        std::vector<Args> literalArgs; // ready arguments of queries that take only literals
         NodeId root = NoNode;
         bool complex = false; // contains statement separators; value comes from `return`
 
