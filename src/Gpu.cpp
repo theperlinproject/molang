@@ -254,11 +254,11 @@ namespace molang::gpu {
     }
 
     std::string EmitKernel(const Expr& expr, Language language) {
-        const auto& c = expr.Impl();
-        if (!c.kernel || !c.gpuEligible)
+        const auto* plan = expr.Impl().Batch();
+        if (!plan || !plan->gpuEligible)
             return {};
         std::string out;
-        if (!Emitter(*c.kernel, language).Run(out))
+        if (!Emitter(*plan->kernel, language).Run(out))
             return {};
         return out;
     }
@@ -574,14 +574,14 @@ namespace molang::gpu {
 
         std::unique_ptr<Device::Pending> OpenCLDevice::Submit(const Expr& expr, const BatchColumns& columns,
                                                                std::span<double> result) {
-            const auto& c = expr.Impl();
-            if (!c.kernel || !c.gpuEligible || columns.count == 0 || columns.count > 0x7fffffff ||
+            const auto* plan = expr.Impl().Batch();
+            if (!plan || !plan->gpuEligible || columns.count == 0 || columns.count > 0x7fffffff ||
                 result.size() < columns.count)
                 return nullptr;
             const size_t count = columns.count;
             const size_t stride = (count + 63) & ~size_t{63};
-            const size_t inputs = c.kernel->inputs;
-            const size_t outputs = 1 + c.kernel->outputs.size();
+            const size_t inputs = plan->kernel->inputs;
+            const size_t outputs = 1 + plan->kernel->outputs.size();
             std::unique_lock lock(mutex);
             cl_kernel kernel = KernelFor(expr);
             if (!kernel)

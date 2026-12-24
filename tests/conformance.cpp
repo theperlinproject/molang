@@ -371,6 +371,17 @@ namespace {
             Fail("identical expressions were not shared");
         if (molang::Expr::Parse("v.a + 1") != molang::Expr::Parse("variable.A+1"))
             Fail("equivalent expressions were not deduplicated");
+        molang::CompileOptions shallow;
+        shallow.maxDepth = 2;
+        if (molang::Expr::Parse("((((v.a))))", shallow)->Ok() || !molang::Expr::Parse("((((v.a))))")->Ok())
+            Fail("expressions with other options were shared");
+        for (double number : {1.0, -0.0, 1e-7, 1e300, 0.1}) {
+            auto constant = molang::Expr::Constant(number);
+            if (!constant->IsConstant() || !Same(constant->Number(s), number) || !Same(constant->Eval(s).n, number))
+                Fail("wrong constant for " + std::to_string(number));
+            if (constant != molang::Expr::Constant(number))
+                Fail("equal constants were not shared");
+        }
     }
 
     // A host that resolves query names once sees the arguments of the text.

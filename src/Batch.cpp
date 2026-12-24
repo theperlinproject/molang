@@ -199,9 +199,7 @@ namespace molang::detail {
             auto compiled = Compile("(v.a * 2.5 + v.b * v.c - math.abs(v.a - v.c)) > 0.5 ? "
                                     "math.clamp(v.a, -1, 1) * q.x : math.floor(v.b) + v.c / (v.a + 3)",
                                     CompileOptions{});
-            if (!compiled->kernel)
-                return list.back();
-            const KernelProgram& k = *compiled->kernel;
+            const KernelProgram& k = *compiled->Batch()->kernel;
             constexpr size_t lanes = 2048;
             std::vector<std::vector<double>> data(k.inputs, std::vector<double>(lanes));
             std::vector<const double*> inputs;
@@ -281,10 +279,10 @@ namespace molang {
 
         bool RunSimdKernel(const Expr& expr, std::string_view kernel, const BatchColumns& columns,
                            std::span<double> result) {
-            const auto& c = expr.Impl();
-            if (!c.kernel || result.size() < columns.count)
+            const auto* plan = expr.Impl().Batch();
+            if (!plan || !plan->kernel || result.size() < columns.count)
                 return false;
-            return detail::RunKernelNamed(kernel, *c.kernel, columns, result);
+            return detail::RunKernelNamed(kernel, *plan->kernel, columns, result);
         }
     }
 }

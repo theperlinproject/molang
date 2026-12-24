@@ -1711,6 +1711,11 @@ namespace molang::detail {
             return true;
         }
 
+        // Expressions stay loaded for as long as their pack.
+        template <class... Vectors> void Trim(Vectors&... vectors) {
+            (vectors.shrink_to_fit(), ...);
+        }
+
         // Builds the arguments of queries that only take literals once.
         void PrepareLiteralArgs(Ast& ast) {
             for (Node& n : ast.nodes) {
@@ -1834,6 +1839,33 @@ namespace molang::detail {
 
     Compiled::~Compiled() = default;
 
+    const BatchPlan* Compiled::Batch() const {
+        std::call_once(batchOnce, [this] {
+            auto plan = std::make_unique<BatchPlan>();
+            if (!constant) {
+                auto program = std::make_unique<Program>();
+                if (!scalar || !Emitter(ast, *program, true, options, &plan->signature).Run())
+                    return;
+                FoldConstants(*program);
+                RemoveTrivialJumps(*program);
+                program->inputs = static_cast<uint16_t>(plan->signature.inputs.size());
+                program->jumpFree = std::none_of(program->code.begin(), program->code.end(), [](const Insn& i) {
+                    return IsJump(i.op) || i.op == Op::Tick;
+                });
+                for (const auto& o : program->outputs)
+                    plan->signature.outputs.push_back(o.id);
+                if (program->jumpFree) {
+                    OptimizeStraightLine(*program);
+                    plan->kernel = Lower(*program);
+                    plan->gpuEligible = !traits.loops && GpuOps(*plan->kernel);
+                }
+                plan->program = std::move(program);
+            }
+            batch = std::move(plan);
+        });
+        return batch.get();
+    }
+
     std::unique_ptr<Compiled> Compile(std::string_view source, const CompileOptions& options) {
         auto c = std::make_unique<Compiled>();
         c->options = options;
@@ -1863,38 +1895,23 @@ namespace molang::detail {
             c->traits.returnsString = c->traits.strings;
         }
 
-        PrepareLiteralArgs(c->ast);
-        auto scalar = std::make_unique<Program>();
-        if (Emitter(c->ast, *scalar, false, options, nullptr).Run()) {
-            FoldConstants(*scalar);
-            RemoveTrivialJumps(*scalar);
-            RemoveDeadCode(*scalar);
-            c->scalar = std::move(scalar);
-        } else if (!c->ast.complex && root.count == 1) {
-            const Node& value = c->ast[c->ast.Kid(root, 0)];
-            if (value.kind == NodeKind::String || value.kind == NodeKind::Resource)
-                c->literal = std::make_unique<const Value>(Value::Str(c->ast.strings[value.text]));
-        }
-        auto batch = std::make_unique<Program>();
-        BatchSignature signature;
-        if (c->scalar && Emitter(c->ast, *batch, true, options, &signature).Run()) {
-            FoldConstants(*batch);
-            RemoveTrivialJumps(*batch);
-            batch->inputs = static_cast<uint16_t>(signature.inputs.size());
-            batch->jumpFree = std::none_of(batch->code.begin(), batch->code.end(), [](const Insn& i) {
-                return IsJump(i.op) || i.op == Op::Tick;
-            });
-            for (const auto& o : batch->outputs)
-                signature.outputs.push_back(o.id);
-            if (batch->jumpFree) {
-                OptimizeStraightLine(*batch);
-                c->kernel = Lower(*batch);
-                c->gpuEligible = !c->traits.loops && GpuOps(*c->kernel);
+        if (!c->constant) {
+            PrepareLiteralArgs(c->ast);
+            auto scalar = std::make_unique<Program>();
+            if (Emitter(c->ast, *scalar, false, options, nullptr).Run()) {
+                FoldConstants(*scalar);
+                RemoveTrivialJumps(*scalar);
+                RemoveDeadCode(*scalar);
+                Trim(scalar->code, scalar->constants, scalar->variables, scalar->contexts, scalar->queries,
+                     scalar->outputs);
+                c->scalar = std::move(scalar);
+            } else if (!c->ast.complex && root.count == 1) {
+                const Node& value = c->ast[c->ast.Kid(root, 0)];
+                if (value.kind == NodeKind::String || value.kind == NodeKind::Resource)
+                    c->literal = std::make_unique<const Value>(Value::Str(c->ast.strings[value.text]));
             }
-            c->signature = std::move(signature);
-            c->hasSignature = true;
-            c->batch = std::move(batch);
         }
+        Trim(c->ast.nodes, c->ast.kids, c->ast.strings);
         return c;
     }
 }

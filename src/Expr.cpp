@@ -3,6 +3,7 @@
 #include "Bytecode.hpp"
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -120,19 +121,32 @@ namespace molang {
     }
 
     std::shared_ptr<Expr> Expr::Constant(double v) {
+        // Packs repeat few numbers very often.
+        constexpr size_t kMaxNumbers = 1 << 16;
+        static std::mutex mutex;
+        static std::unordered_map<uint64_t, ExprPtr> numbers;
+        const uint64_t bits = std::bit_cast<uint64_t>(v);
+        {
+            std::lock_guard lock(mutex);
+            if (const auto it = numbers.find(bits); it != numbers.end())
+                return it->second;
+        }
+        ExprPtr made;
         char buffer[40];
         std::snprintf(buffer, sizeof buffer, "%.17g", v);
-        if (std::isfinite(v) && !std::strpbrk(buffer, "eE"))
-            return Parse(buffer);
-        auto c = detail::Compile("0", CompileOptions{});
-        c->constantValue = v;
-        auto& node = c->ast.nodes[c->ast.Kid(c->ast[c->ast.root], 0)];
-        node.number = v;
-        c->scalar.reset();
-        c->batch.reset();
-        c->kernel.reset();
-        c->hasSignature = false;
-        return std::make_shared<Expr>(std::move(c));
+        if (std::isfinite(v) && !std::strpbrk(buffer, "eE")) {
+            made = Parse(buffer);
+        } else {
+            auto c = detail::Compile("0", CompileOptions{});
+            c->constantValue = v;
+            auto& node = c->ast.nodes[c->ast.Kid(c->ast[c->ast.root], 0)];
+            node.number = v;
+            made = std::make_shared<Expr>(std::move(c));
+        }
+        std::lock_guard lock(mutex);
+        if (numbers.size() >= kMaxNumbers)
+            numbers.clear();
+        return numbers.try_emplace(bits, std::move(made)).first->second;
     }
 
     bool Expr::Ok() const {
@@ -160,20 +174,21 @@ namespace molang {
         return impl->scalar != nullptr;
     }
     const BatchSignature* Expr::Batch() const {
-        return impl->hasSignature ? &impl->signature : nullptr;
+        const auto* plan = impl->Batch();
+        return plan ? &plan->signature : nullptr;
     }
 
     bool Expr::HasJit() const {
-        const auto& c = *impl;
-        if (!c.kernel || c.traits.loops || !detail::JitAvailable())
+        const auto* plan = impl->Batch();
+        if (!plan || !plan->kernel || impl->traits.loops || !detail::JitAvailable())
             return false;
-        std::call_once(c.jitOnce, [&] {
-            c.jit = detail::CompileJit(*c.kernel);
-            if (c.jit)
+        std::call_once(plan->jitOnce, [&] {
+            plan->jit = detail::CompileJit(*plan->kernel);
+            if (plan->jit)
                 CountStat(&Statistics::jitCompilations, 1);
-            c.jitReady.store(true, std::memory_order_release);
+            plan->jitReady.store(true, std::memory_order_release);
         });
-        return c.jit != nullptr;
+        return plan->jit != nullptr;
     }
 
     Value Expr::EvalReference(Scope& scope) const {
@@ -236,10 +251,11 @@ namespace molang {
         };
         if (impl->scalar)
             dump("scalar", *impl->scalar);
-        if (impl->batch)
-            dump("batch", *impl->batch);
-        if (impl->kernel) {
-            const auto& k = *impl->kernel;
+        const auto* plan = impl->Batch();
+        if (plan && plan->program)
+            dump("batch", *plan->program);
+        if (plan && plan->kernel) {
+            const auto& k = *plan->kernel;
             out << "kernel (" << k.inputs << " inputs, " << k.constants.size() << " constants, " << k.scratch
                 << " scratch)\n";
             for (const auto& i : k.code)
@@ -269,10 +285,11 @@ namespace molang {
     }
 
     bool Expr::EvaluateColumns(const BatchColumns& columns, std::span<double> result, Backend backend) const {
-        const auto& c = *impl;
-        if (!c.hasSignature || result.size() < columns.count || columns.inputs.size() < c.signature.inputs.size() ||
-            columns.outputs.size() < c.signature.outputs.size())
+        const auto* plan = impl->Batch();
+        if (!plan || result.size() < columns.count || columns.inputs.size() < plan->signature.inputs.size() ||
+            columns.outputs.size() < plan->signature.outputs.size())
             return false;
+        const auto& c = *plan;
         const size_t n = columns.count;
         if (n == 0)
             return true;
@@ -289,6 +306,10 @@ namespace molang {
             return true;
         };
 
+        if (impl->constant && backend != Backend::Reference && backend != Backend::GPU) {
+            std::fill_n(result.begin(), n, impl->constantValue);
+            return done(&Statistics::scalarLanes);
+        }
         switch (backend) {
         case Backend::Reference:
             return false;
@@ -298,7 +319,7 @@ namespace molang {
                 detail::RunKernelScalar(*c.kernel, columns, result, 0, n);
                 return done(&Statistics::scalarLanes);
             }
-            detail::RunBatchScalar(*c.batch, columns, result, 0, n);
+            detail::RunBatchScalar(*c.program, columns, result, 0, n);
             return done(&Statistics::scalarLanes);
         case Backend::SIMD:
             if (!c.kernel)
@@ -321,7 +342,7 @@ namespace molang {
         }
 
         if (!c.kernel) {
-            detail::RunBatchScalar(*c.batch, columns, result, 0, n);
+            detail::RunBatchScalar(*c.program, columns, result, 0, n);
             return done(&Statistics::scalarLanes);
         }
         // GPU: only for large batches on hardware devices, and only while it is
@@ -341,14 +362,15 @@ namespace molang {
                 }
             }
         }
-        const uint64_t seen = c.batchLanes.fetch_add(n, std::memory_order_relaxed) + n;
+        const uint64_t seen = c.lanes.fetch_add(n, std::memory_order_relaxed) + n;
         const bool measure = c.gpuEligible && n >= kGpuMinLanes;
-        const auto t = std::chrono::steady_clock::now();
         // Native code once the expression is hot, and only while it measures
         // faster than the SIMD kernel on this machine.
         const int decision = c.jitDecision.load(std::memory_order_relaxed);
-        if (decision >= 0 && n >= kJitMinLanes && (c.jitReady.load(std::memory_order_acquire) || seen >= kJitHotLanes) &&
-            HasJit()) {
+        const bool hot = decision >= 0 && n >= kJitMinLanes &&
+                         (c.jitReady.load(std::memory_order_acquire) || seen >= kJitHotLanes);
+        const auto t = std::chrono::steady_clock::now();
+        if (hot && HasJit()) {
             const bool trial = decision == 0;
             const uint32_t round = trial ? c.jitTrials.fetch_add(1, std::memory_order_relaxed) : 0;
             if (!trial || round % 2 == 0) {
@@ -375,26 +397,26 @@ namespace molang {
     }
 
     bool Expr::EvaluateBatch(std::span<Scope> scopes, std::span<double> output, Backend backend) const {
-        const auto& c = *impl;
+        const auto* plan = impl->Batch();
         if (output.size() != scopes.size())
             return false;
-        const bool perScope = !c.hasSignature || !c.signature.outputs.empty();
+        const bool perScope = !plan || !plan->signature.outputs.empty();
         if (perScope || backend == Backend::Reference || backend == Backend::Bytecode) {
             if (backend == Backend::SIMD || backend == Backend::JIT || backend == Backend::GPU ||
-                (backend == Backend::Scalar && !c.hasSignature))
+                (backend == Backend::Scalar && !plan))
                 return false;
             for (size_t i = 0; i < scopes.size(); ++i)
                 output[i] = backend == Backend::Reference ? NumberInterpreted(scopes[i]) : Number(scopes[i]);
             return true;
         }
-        if (backend == Backend::SIMD && !c.kernel)
+        if (backend == Backend::SIMD && !plan->kernel && !impl->constant)
             return false;
         if (backend == Backend::JIT && !HasJit())
             return false;
         // Gather structure-of-arrays inputs. Lanes whose inputs are not plain
         // numbers are re-evaluated per scope afterwards.
         const size_t n = scopes.size();
-        const auto& inputs = c.signature.inputs;
+        const auto& inputs = plan->signature.inputs;
         thread_local std::vector<double> storage;
         thread_local std::vector<const double*> pointers;
         thread_local std::vector<uint8_t> slow;
@@ -469,15 +491,36 @@ namespace molang {
     // ---- ExpressionCache
 
     struct ExpressionCache::State {
+        struct Key {
+            std::string text;
+            CompileOptions options;
+        };
+        struct KeyView {
+            std::string_view text;
+            const CompileOptions& options;
+        };
+        struct Hash {
+            using is_transparent = void;
+            size_t operator()(const auto& key) const {
+                // Options hardly ever differ; equality tells them apart.
+                return std::hash<std::string_view>{}(key.text);
+            }
+        };
+        struct Equal {
+            using is_transparent = void;
+            bool operator()(const auto& a, const auto& b) const {
+                return std::string_view(a.text) == b.text && a.options == b.options;
+            }
+        };
         std::mutex mutex;
         size_t capacity;
-        std::list<std::string> order; // most recent first
+        std::list<const Key*> order; // keys of byText, most recent first
         struct Entry {
             ExprPtr expr;
-            std::list<std::string>::iterator position;
+            std::list<const Key*>::iterator position;
         };
-        std::unordered_map<std::string, Entry> byText;
-        std::unordered_map<std::string, std::weak_ptr<Expr>> byCanonical;
+        std::unordered_map<Key, Entry, Hash, Equal> byText;
+        std::unordered_map<Key, std::weak_ptr<Expr>, Hash, Equal> byCanonical;
         Stats stats;
     };
 
@@ -487,18 +530,8 @@ namespace molang {
 
     ExpressionCache::~ExpressionCache() = default;
 
-    namespace {
-        std::string Key(std::string_view text, const CompileOptions& o) {
-            std::string key(text);
-            key.push_back('\0');
-            key += std::to_string(o.maxLoopIterations) + ':' + std::to_string(o.maxTotalIterations) + ':' +
-                   std::to_string(o.maxSourceLength) + ':' + std::to_string(o.maxDepth);
-            return key;
-        }
-    }
-
     ExprPtr ExpressionCache::Get(std::string_view text, const CompileOptions& options) {
-        const std::string key = Key(text, options);
+        const State::KeyView key{text, options};
         {
             std::lock_guard lock(state->mutex);
             const auto it = state->byText.find(key);
@@ -516,22 +549,21 @@ namespace molang {
         CountStat(&Statistics::compileNanoseconds,
                   static_cast<uint64_t>(
                       std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count()));
-        const std::string canonical = compiled->canonical + '\0' + key.substr(text.size());
         std::lock_guard lock(state->mutex);
         const auto existing = state->byText.find(key);
         if (existing != state->byText.end())
             return existing->second.expr;
-        ExprPtr expr;
-        if (auto shared = state->byCanonical[canonical].lock())
-            expr = std::move(shared); // identical expression from another source text
-        else {
+        auto& canonical = state->byCanonical[State::Key{compiled->canonical, options}];
+        ExprPtr expr = canonical.lock(); // identical expression from another source text
+        if (!expr) {
             expr = std::make_shared<Expr>(std::move(compiled));
-            state->byCanonical[canonical] = expr;
+            canonical = expr;
         }
-        state->order.push_front(key);
-        state->byText[key] = {expr, state->order.begin()};
+        const auto added = state->byText.try_emplace(State::Key{std::string(text), options}).first;
+        state->order.push_front(&added->first);
+        added->second = {expr, state->order.begin()};
         while (state->byText.size() > state->capacity) {
-            state->byText.erase(state->order.back());
+            state->byText.erase(state->byText.find(*state->order.back()));
             state->order.pop_back();
             ++state->stats.evictions;
         }

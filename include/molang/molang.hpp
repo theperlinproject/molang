@@ -339,6 +339,8 @@ namespace molang {
         // Maximum source length and nesting accepted from untrusted input.
         size_t maxSourceLength = 1 << 16;
         int maxDepth = 256;
+
+        bool operator==(const CompileOptions&) const = default;
     };
 
     // What an expression reads, writes and depends on. Hosts use this to

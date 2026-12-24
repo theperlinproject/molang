@@ -84,6 +84,26 @@ namespace molang::detail {
 
     struct JitCode;
 
+    // Compiled when the first batch asks for it.
+    struct BatchPlan {
+        BatchSignature signature;
+        std::unique_ptr<Program> program; // null for constants
+        std::unique_ptr<KernelProgram> kernel; // null when the program jumps
+        bool gpuEligible = false;
+
+        // Adaptive execution state; mutable because compiled expressions are
+        // logically immutable and shared between threads.
+        mutable std::atomic<uint64_t> lanes{0};
+        mutable std::once_flag jitOnce;
+        mutable std::shared_ptr<JitCode> jit;
+        mutable std::atomic<bool> jitReady{false};
+        mutable std::atomic<uint32_t> gpuNsPerLaneX1000{0}, cpuNsPerLaneX1000{0};
+        // Measured JIT versus SIMD kernel cost; the JIT is kept only if faster.
+        mutable std::atomic<uint32_t> jitNsX1000{0}, simdNsX1000{0};
+        mutable std::atomic<uint32_t> jitTrials{0};
+        mutable std::atomic<int> jitDecision{0}; // 0 measuring, 1 JIT, -1 SIMD
+    };
+
     struct Compiled {
         Ast ast;
         bool ok = true;
@@ -95,26 +115,16 @@ namespace molang::detail {
         double constantValue = 0;
         std::unique_ptr<const Value> literal; // the whole expression is one string
         CompileOptions options;
-        std::unique_ptr<Program> scalar;
-        std::unique_ptr<Program> batch;
-        std::unique_ptr<KernelProgram> kernel;
-        BatchSignature signature;
-        bool hasSignature = false;
-        bool gpuEligible = false;
+        std::unique_ptr<Program> scalar; // null for constants and for the tree interpreter
 
-        // Adaptive execution state; mutable because compiled expressions are
-        // logically immutable and shared between threads.
-        mutable std::atomic<uint64_t> batchLanes{0};
-        mutable std::once_flag jitOnce;
-        mutable std::shared_ptr<JitCode> jit;
-        mutable std::atomic<bool> jitReady{false};
-        mutable std::atomic<uint32_t> gpuNsPerLaneX1000{0}, cpuNsPerLaneX1000{0};
-        // Measured JIT versus SIMD kernel cost; the JIT is kept only if faster.
-        mutable std::atomic<uint32_t> jitNsX1000{0}, simdNsX1000{0};
-        mutable std::atomic<uint32_t> jitTrials{0};
-        mutable std::atomic<int> jitDecision{0}; // 0 measuring, 1 JIT, -1 SIMD
+        // Null when the expression cannot run as a batch.
+        const BatchPlan* Batch() const;
 
         ~Compiled();
+
+    private:
+        mutable std::once_flag batchOnce;
+        mutable std::unique_ptr<const BatchPlan> batch;
     };
 
     std::unique_ptr<Compiled> Compile(std::string_view source, const CompileOptions& options);
