@@ -410,6 +410,30 @@ namespace {
         }
     }
 
+    void Variables() {
+        molang::VariableTable table;
+        std::vector<molang::Symbol> names;
+        std::vector<double> numbers;
+        for (int i = 0; i < 20; ++i) {
+            names.push_back(molang::Intern("assigned_" + std::to_string(i)));
+            numbers.push_back(i * 0.5);
+        }
+        table["old"] = Value::Num(1);
+        table["text"] = Value::Str("a");
+        table["structure"].MemberRef(names[0]) = Value::Num(2);
+        for (const size_t count : {size_t{3}, names.size(), size_t{16}, size_t{0}, size_t{5}}) {
+            table.AssignNumbers(std::span(names).first(count), std::span(numbers).first(count));
+            if (table.size() != count || table.contains("old") || table.contains("text"))
+                Fail("assigned numbers kept old names");
+            for (size_t i = 0; i < names.size(); ++i) {
+                const Value* v = table.Find(names[i]);
+                if ((v != nullptr) != (i < count) || (v && (!v->IsNumber() || v->n != numbers[i])))
+                    Fail("assigned number " + std::to_string(i) + " of " + std::to_string(count));
+            }
+            table["text"] = Value::Str("a");
+        }
+    }
+
     void Invalid() {
         ExpectInvalid("1 +");
         ExpectInvalid("(1");
@@ -457,6 +481,7 @@ int main() {
     Random();
     Caching();
     QueriesById();
+    Variables();
     Invalid();
     Traits();
     return Finish("conformance");

@@ -284,6 +284,18 @@ namespace molang {
         }
     }
 
+    void VariableTable::AssignNumbers(std::span<const Symbol> names, std::span<const double> numbers) {
+        ids.assign(names.begin(), names.end());
+        values.resize(names.size());
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (values[i].IsNumber())
+                values[i].n = numbers[i];
+            else
+                values[i] = Value::Num(numbers[i]);
+        }
+        Rehash();
+    }
+
     VariableTable::iterator VariableTable::find(std::string_view name) {
         const Symbol id = FindSymbol(name);
         const int slot = id == NoSymbol ? -1 : Slot(id);

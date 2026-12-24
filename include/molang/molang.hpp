@@ -140,6 +140,8 @@ namespace molang {
             Ref(id) = std::move(value);
         }
         void SetNumber(Symbol id, double value);
+        // Same as clear() and SetNumber() for every name, which must differ from each other.
+        void AssignNumbers(std::span<const Symbol> names, std::span<const double> numbers);
         double Number(Symbol id) const {
             const Value* v = Find(id);
             return v ? v->n : 0.0;
