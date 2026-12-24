@@ -280,6 +280,12 @@ namespace {
         Expect("math.ease_in_back(0, 1, 0)", 0);
         Expect("math.ease_out_bounce(0, 1, 1)", 1);
         Expect("math.ease_in_elastic(0, 1, 1)", 1);
+        constexpr double overshoot = 1.70158 * 1.525;
+        constexpr double half = 0.25 * ((overshoot + 1) * 0.5 - overshoot) / 2;
+        Expect("math.ease_in_out_back(0, 1, 0.25)", half);
+        Expect("math.ease_in_out_back(0, 1, 0.75)", 1 - half);
+        Expect("math.ease_in_out_back(0, 1, v.t)", half, [](auto& s) { s.variables["t"] = Value::Num(0.25); });
+        Expect("math.ease_in_out_back(0, 1, v.t)", 1 - half, [](auto& s) { s.variables["t"] = Value::Num(0.75); });
         Expect("math.sinh(0) + math.cosh(0) + math.tanh(0)", 1);
         Expect("math.sin(v.a) * 2", std::sin(30 * std::numbers::pi / 180) * 2,
                [](auto& s) { s.variables["a"] = Value::Num(30); });

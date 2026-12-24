@@ -137,6 +137,12 @@ namespace molang::detail::math {
         }
     }
 
+    // The in-out back curve overshoots further than the one-sided curves.
+    inline double EaseInOutHalf(int curve, double x) {
+        constexpr double overshoot = 1.70158 * 1.525;
+        return curve == 7 ? x * x * ((overshoot + 1) * x - overshoot) : EaseIn(curve, x);
+    }
+
     inline double Ease(int id, double a, double b, double t) {
         t = std::clamp(t, 0.0, 1.0);
         const int curve = id / 3, mode = id % 3;
@@ -146,7 +152,7 @@ namespace molang::detail::math {
         else if (mode == 1)
             w = 1 - EaseIn(curve, 1 - t);
         else
-            w = t < 0.5 ? EaseIn(curve, t * 2) / 2 : 1 - EaseIn(curve, (1 - t) * 2) / 2;
+            w = t < 0.5 ? EaseInOutHalf(curve, t * 2) / 2 : 1 - EaseInOutHalf(curve, (1 - t) * 2) / 2;
         return a + (b - a) * w;
     }
 
