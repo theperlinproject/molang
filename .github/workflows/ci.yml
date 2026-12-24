@@ -27,7 +27,7 @@ jobs:
           # Visual Studio's bundled clang-cl; the runner's standalone LLVM can lag the STL's minimum.
           - { name: windows-clang-cl, os: windows-latest, toolset: ClangCL, type: Release, shared: OFF }
           - { name: macos-arm64, os: macos-latest, type: Release, shared: OFF }
-          - { name: macos-x64, os: macos-13, type: Release, shared: OFF }
+          - { name: macos-x64, os: macos-15-intel, type: Release, shared: OFF }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
