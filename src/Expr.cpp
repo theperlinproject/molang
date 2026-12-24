@@ -2,6 +2,7 @@
 
 #include "Bytecode.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>
