@@ -44,4 +44,34 @@ namespace molang::detail {
         RunTileImpl<Sse2>(code, count, imm, slots, n);
     }
 }
+#include "FloatTile.hpp"
+namespace {
+    struct FloatOps {
+        using T = __m128;
+        static constexpr size_t width = 4;
+        static T load(const float* p) { return _mm_loadu_ps(p); }
+        static void store(float* p,T x) { _mm_storeu_ps(p,x); }
+        static T splat(float k) { return _mm_set1_ps(k); }
+        static T add(T x,T y) { return _mm_add_ps(x,y); }
+        static T sub(T x,T y) { return _mm_sub_ps(x,y); }
+        static T mul(T x,T y) { return _mm_mul_ps(x,y); }
+        static T low(T x,T y) { return _mm_min_ps(y,x); }
+        static T high(T x,T y) { return _mm_max_ps(y,x); }
+        static T finite(T x) {
+            auto mag = _mm_andnot_ps(splat(-0.f),x);
+            return _mm_and_ps(x,_mm_cmple_ps(mag,splat(std::numeric_limits<float>::max())));
+        }
+        static T divide(T x,T y) {
+            auto mag = _mm_andnot_ps(splat(-0.f),y);
+            auto ok = _mm_cmpge_ps(mag,splat(std::numeric_limits<float>::epsilon()));
+            auto divisor = _mm_or_ps(_mm_and_ps(ok,y),_mm_andnot_ps(ok,splat(1)));
+            return _mm_and_ps(ok,_mm_div_ps(x,divisor));
+        }
+    };
+}
+namespace molang::detail {
+    size_t FloatSse2(Op op,float* dst,const float* a,const float* b,const float* c,float k,size_t n) {
+        return FloatPrefix<FloatOps>(op,dst,a,b,c,k,n);
+    }
+}
 #endif

@@ -3,6 +3,7 @@
 #include "OpCodes.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -45,6 +46,49 @@ namespace molang::detail {
         const Args* literal = nullptr; // arguments with strings, owned by the syntax tree
     };
 
+    inline double ClockValue(const Scope& s, QueryCode code) {
+        if (!s.worldTicks)
+            return 0;
+        if (code == QueryCode::MoonPhase || code == QueryCode::MoonBrightness) {
+            const int day = *s.worldTicks / 24000;
+            const auto phase = static_cast<unsigned>(*s.worldTicks < 0 ? day - 1 : day) & 7;
+            constexpr float brightness[] = {1, .75f, .5f, .25f, 0, .25f, .5f, .75f};
+            return code == QueryCode::MoonPhase ? static_cast<double>(phase) : brightness[phase];
+        }
+        const float ticks = static_cast<float>(*s.worldTicks) + 6000.f;
+        if (code == QueryCode::Day)
+            return ticks / 24000.f;
+        if (code == QueryCode::TimeOfDay)
+            return std::fmod(ticks, 24000.f) / 24000.f;
+        return 0;
+    }
+
+    // Keep direct, VM and gathered query reads on the same cache contract.
+    inline Host::Status ReadQuery(Scope& s, Symbol id, QueryCode code, std::span<const double> args, double& value) {
+        value = 0;
+        if (s.queryValues && args.empty() && s.queryValues->Get(code, value))
+            return Host::Status::Number;
+        if (!s.host) {
+            if (args.empty())
+                value = ClockValue(s, code);
+            return Host::Status::Missing;
+        }
+        bool cache = s.cacheQueries && args.empty();
+        if (cache) {
+            if (const auto* hit = s.queryCache.Find(id)) {
+                value = hit->n;
+                return hit->IsNumber() ? Host::Status::Number : Host::Status::Other;
+            }
+            cache = !s.host->Volatile(SymbolName(id));
+        }
+        const auto status = s.host->QueryNumber(id, code, args, value);
+        if (status == Host::Status::Missing)
+            value = args.empty() ? ClockValue(s, code) : 0;
+        if (cache && status != Host::Status::Other)
+            s.queryCache.StoreNumber(id, value);
+        return status;
+    }
+
     struct Program {
         std::vector<Insn> code;
         std::vector<double> constants;
@@ -57,10 +101,13 @@ namespace molang::detail {
         struct Output {
             Symbol id;
             uint16_t reg;
-            uint16_t flag; // register that is non-zero when written (scalar); unused for batch
+            uint16_t flag; // register that is non-zero when written
+            uint16_t input = 0; // original column for untouched binary32 outputs
         };
         std::vector<Output> outputs;
         uint16_t inputs = 0;
+        bool narrow = false;
+        Op direct = Op::Ret; // leaf load or query selecting two constants
         bool jumpFree = false;
         bool calls = false;
         bool random = false;
@@ -72,6 +119,7 @@ namespace molang::detail {
         std::vector<Insn> code; // d, a, b, c are slots; Input/Const/Move removed
         uint16_t inputs = 0;
         std::vector<double> constants;
+        bool narrow = false;
         uint16_t scratch = 0;
         uint16_t result = 0;
         std::vector<uint16_t> outputs;
@@ -89,7 +137,7 @@ namespace molang::detail {
         BatchSignature signature;
         std::unique_ptr<Program> program; // null for constants
         std::unique_ptr<KernelProgram> kernel; // null when the program jumps
-        bool gpuEligible = false;
+        bool ordered = false; // callbacks require scalar ordering for scope batches
 
         // Adaptive execution state; mutable because compiled expressions are
         // logically immutable and shared between threads.
@@ -97,7 +145,6 @@ namespace molang::detail {
         mutable std::once_flag jitOnce;
         mutable std::shared_ptr<JitCode> jit;
         mutable std::atomic<bool> jitReady{false};
-        mutable std::atomic<uint32_t> gpuNsPerLaneX1000{0}, cpuNsPerLaneX1000{0};
         // Measured JIT versus SIMD kernel cost; the JIT is kept only if faster.
         mutable std::atomic<uint32_t> jitNsX1000{0}, simdNsX1000{0};
         mutable std::atomic<uint32_t> jitTrials{0};
@@ -141,6 +188,7 @@ namespace molang::detail {
     std::shared_ptr<JitCode> CompileJit(const KernelProgram& k);
     bool RunJit(const JitCode& code, const KernelProgram& k, const BatchColumns& columns, std::span<double> result);
     bool JitAvailable();
+    void RunFloatJit(const JitCode&, const float* const*, float* const*, size_t);
 
     extern std::atomic<bool> statsEnabled;
     inline bool StatisticsEnabled() {

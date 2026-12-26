@@ -2,11 +2,13 @@
 #include "molang/export.hpp"
 
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -217,31 +219,16 @@ namespace molang {
 
     using ArrayTable = std::map<std::string, std::vector<Value>, std::less<>>;
 
-    bool ItemUseQuery(std::string_view name, const Args& args, Value& out, bool usingItem, bool offhand,
+    MOLANG_API bool ItemUseQuery(std::string_view name, const Args& args, Value& out, bool usingItem, bool offhand,
                       float usedTicks, float maxTicks);
 
     // Common query names resolved once at compilation, so hosts can switch on
     // a number. The numbering is host independent; unknown names are Unknown.
     enum class QueryCode : int16_t {
         Unknown = -1,
-        AnimTime,
-        LifeTime,
-        ModifiedDistanceMoved,
-        WalkDistance,
-        ModifiedMoveSpeed,
-        GroundSpeed,
-        VerticalSpeed,
-        DeltaTime,
-        FrameAlpha,
-        YawSpeed,
-        TimeOfDay,
-        IsOnGround,
-        IsAlive,
-        IsMoving,
-        IsFirstPerson,
-        HeadXRotation,
-        HeadYRotation,
-        BodyYRotation,
+#define MOLANG_QUERY(code, name) code,
+#include "QueryList.inc"
+#undef MOLANG_QUERY
         Count
     };
     MOLANG_API QueryCode ResolveQuery(std::string_view name);
@@ -276,20 +263,63 @@ namespace molang {
         }
     };
 
+    // Optional snapshot of already computed numeric channels. Supply one per
+    // actor or share a read-only snapshot among workers. An absent bit falls
+    // through to the regular callback, including for custom query names.
+    class QueryValues {
+        static constexpr size_t count = static_cast<size_t>(QueryCode::Count);
+        std::array<float, count> values{};
+        std::bitset<count> present;
+    public:
+        bool Set(QueryCode code, float value) {
+            const auto index = static_cast<size_t>(code);
+            if (index >= count)
+                return false;
+            values[index] = value;
+            present[index] = true;
+            return true;
+        }
+        bool Get(QueryCode code, double& out) const {
+            const auto index = static_cast<size_t>(code);
+            if (index >= count || !present[index])
+                return false;
+            out = values[index];
+            return true;
+        }
+        void clear() { present.reset(); }
+    };
+
     // Small cache for non-volatile, argument-free queries within one scope.
     class MOLANG_API QueryCache {
     public:
-        const Value* Find(Symbol id) const;
+        const Value* Find(Symbol id) const {
+            if (entries.empty())
+                return nullptr;
+            const size_t slot = indices[id & 15];
+            if (slot < used && entries[slot].first == id)
+                return &entries[slot].second;
+            for (size_t j = 0; j < used; ++j)
+                if (entries[j].first == id)
+                    return &entries[j].second;
+            return nullptr;
+        }
         void Store(Symbol id, const Value& value);
+        void StoreNumber(Symbol id, double value);
         void clear() {
-            entries.clear();
+            // Keep numeric slots constructed across frames. Drop owned objects.
+            if (typed)
+                entries.clear();
+            typed = false;
+            used = 0;
         }
-        bool empty() const {
-            return entries.empty();
-        }
+        bool empty() const { return used == 0; }
 
     private:
+        Value& Slot(Symbol id);
         std::vector<std::pair<Symbol, Value>> entries;
+        size_t used = 0;
+        std::array<uint8_t, 16> indices{};
+        bool typed = false;
     };
 
     struct MOLANG_API Scope {
@@ -302,6 +332,7 @@ namespace molang {
         // Render-controller arrays are immutable after loading. Owning a shared
         // reference keeps them alive across resource-pack replacement.
         std::shared_ptr<const ArrayTable> sharedArrays;
+        // Clear queryCache when changing host, frame, or volatility rules.
         bool cacheQueries = false;
         QueryCache queryCache;
         double stateTime = 0;
@@ -309,6 +340,9 @@ namespace molang {
         double thisValue = 0;
         double thisVec[3] = {0, 0, 0};
         Random random;
+        // Optional world clock for day/time_of_day when no host value is available.
+        std::optional<int32_t> worldTicks;
+        const QueryValues* queryValues = nullptr; // borrowed until evaluation finishes
 
         void UseArrays(const std::shared_ptr<const ArrayTable>& table) {
             arrays.clear();
@@ -341,6 +375,11 @@ namespace molang {
         // Maximum source length and nesting accepted from untrusted input.
         size_t maxSourceLength = 1 << 16;
         int maxDepth = 256;
+        // Round operands and operation results to finite binary32.
+        bool bedrockNumbers = true;
+        // major * 10000 + minor * 100 + patch, e.g. 11810 for 1.18.10.
+        // Selects the documented ternary and operator precedence rules.
+        int minEngineVersion = 12651;
 
         bool operator==(const CompileOptions&) const = default;
     };
@@ -370,6 +409,7 @@ namespace molang {
         Symbol id = NoSymbol;
         // Constant numeric query arguments; queries with dynamic arguments are not batchable.
         std::vector<double> args;
+        QueryCode code = QueryCode::Unknown;
         // Columns for queries hold the value returned by the host for this lane.
     };
 
@@ -394,9 +434,12 @@ namespace molang {
     public:
         static std::shared_ptr<Expr> Parse(std::string_view text, const CompileOptions& options = {});
         static std::shared_ptr<Expr> Constant(double v);
+        static std::shared_ptr<Expr> Constant(double v, const CompileOptions& options);
 
         Value Eval(Scope& scope) const;
         double Number(Scope& scope) const;
+        // Equivalent to Eval(scope).Truthy(), including typed host results.
+        bool Test(Scope& scope) const;
         // Reference tree interpreter, kept for differential testing.
         Value EvalReference(Scope& scope) const;
         double NumberInterpreted(Scope& scope) const;
@@ -436,6 +479,25 @@ namespace molang {
     };
 
     using ExprPtr = std::shared_ptr<Expr>;
+
+    // Immutable, shareable graph over a numeric snapshot. No host callbacks.
+    class MOLANG_API FloatProgram {
+    public:
+        static std::shared_ptr<const FloatProgram> Compile(std::span<const ExprPtr> channels);
+        std::span<const BatchInput> Inputs() const;
+        size_t Outputs() const;
+        size_t Operations() const;
+        // Request native code at load time, before publication to render workers.
+        // Unsupported hosts or operations retain the portable graph.
+        bool PrepareNative() const;
+        // Columns contain count values. Outputs must not overlap other columns.
+        bool Run(size_t count, std::span<const float* const> inputs, std::span<float* const> outputs) const;
+    private:
+        struct Data;
+        explicit FloatProgram(std::shared_ptr<const Data> data) : data(std::move(data)) {}
+        std::shared_ptr<const Data> data;
+    };
+
 
     // Thread-safe, bounded cache that deduplicates expressions across resource
     // packs by canonical form. Expr::Parse uses the process-wide instance.
@@ -486,8 +548,7 @@ namespace molang {
     MOLANG_API const CpuFeatures& HostCpu();
     // Name of the SIMD kernel selected for this process (after calibration).
     MOLANG_API const char* SelectedSimd();
-    // Runs backend calibration now rather than on first batch use, and opens
-    // a hardware OpenCL device when one with double precision exists.
+    // Runs CPU backend calibration before first batch use.
     MOLANG_API void InitializeBackends();
 
     // Diagnostic access for tests and benchmarks; not needed for normal use.

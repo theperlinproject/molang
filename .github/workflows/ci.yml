@@ -112,28 +112,8 @@ jobs:
             tests/fuzz.cpp obj/*.o -o fuzz-molang
       - run: mkdir -p corpus && ./fuzz-molang -max_total_time=300 -max_len=512 corpus
 
-  opencl-software:
-    # Exact-semantics GPU kernels executed by PoCL on the CPU. This proves the
-    # OpenCL backend compiles and runs; it is not physical GPU testing.
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y ninja-build pocl-opencl-icd ocl-icd-libopencl1
-      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-      - run: cmake --build build
-      - name: Require the OpenCL backend
-        run: |
-          cat > check.cpp <<'CPP'
-          #include <molang/gpu.hpp>
-          #include <cstdio>
-          int main(){ if(!molang::gpu::OpenCLCompiled()) return 2; auto d=molang::gpu::CreateOpenCLDevice(true);
-            if(!d) return 3; std::printf("%s software=%d\n", d->Name(), d->Software()); return 0; }
-          CPP
-          g++ -std=c++23 check.cpp -Iinclude build/libmolang.a -o check && ./check
-      - run: ./build/tests/molang-differential 400
-
   glsl-validation:
-    # GLSL kernels must compile to SPIR-V; validated with glslang.
+    # Vertex shaders must compile to SPIR-V; validated with glslang.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

@@ -1,13 +1,15 @@
 #include "Bytecode.hpp"
-#include "MathOps.hpp"
+#include "BedrockMath.hpp"
 
 #include <algorithm>
+#include <unordered_set>
+#include <unordered_map>
 
 namespace molang::detail {
     namespace {
         class Interpreter {
         public:
-            Interpreter(const Compiled& c, Scope& s) : ast(c.ast), s(s), budget(c.options.maxTotalIterations) {
+            Interpreter(const Compiled& c, Scope& s) : ast(c.ast), s(s), budget(c.options.maxTotalIterations), narrow(c.options.bedrockNumbers) {
                 maxLoop = std::max(0, c.options.maxLoopIterations);
             }
 
@@ -67,12 +69,81 @@ namespace molang::detail {
                 return true;
             }
 
+            Value LocalQuery(const Node& n) {
+                const auto arg = [&](uint32_t i) { return ast.Kid(n, i); };
+                switch (n.query) {
+                case QueryCode::All:
+                case QueryCode::Any: {
+                    if (n.count < 3)
+                        return {};
+                    const Value key = Eval(arg(0));
+                    const bool all = n.query == QueryCode::All;
+                    for (uint32_t j = 1; j < n.count; ++j)
+                        if (Equal(key, Eval(arg(j))) != all)
+                            return Value::Num(!all);
+                    return Value::Num(all);
+                }
+                case QueryCode::InRange: {
+                    if (n.count != 3)
+                        return {};
+                    const auto v = Eval(arg(0)), lo = Eval(arg(1)), hi = Eval(arg(2));
+                    return Value::Num(v.IsNumber() && lo.IsNumber() && hi.IsNumber() && lo.n <= v.n && v.n <= hi.n);
+                }
+                case QueryCode::ApproxEq: {
+                    if (n.count < 2)
+                        return {};
+                    double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+                    for (uint32_t j = 0; j < n.count; ++j) {
+                        const auto v = Eval(arg(j));
+                        if (!v.IsNumber() || !std::isfinite(v.n))
+                            return {};
+                        lo = std::min(lo, v.n);
+                        hi = std::max(hi, v.n);
+                    }
+                    return Value::Num(static_cast<float>(hi) == static_cast<float>(lo));
+                }
+                case QueryCode::CountValues: {
+                    size_t total = 0;
+                    for (uint32_t j = 0; j < n.count; ++j) {
+                        const auto v = Eval(arg(j));
+                        total += v.GetType() == Value::Type::Array ? v.object->elements.size() : 1;
+                    }
+                    return Value::Num(static_cast<double>(total));
+                }
+                case QueryCode::CombineEntities: {
+                    std::vector<Value> result;
+                    std::unordered_map<Host*, std::unordered_set<uint64_t>> seen;
+                    const auto insert = [&](const Value& v) {
+                        if (v.GetType() == Value::Type::Entity && seen[v.entity.host].insert(v.entity.id).second)
+                            result.push_back(v);
+                    };
+                    for (uint32_t j = 0; j < n.count; ++j) {
+                        const auto v = Eval(arg(j));
+                        if (v.GetType() == Value::Type::Array) {
+                            for (const auto& item : v.object->elements)
+                                insert(item);
+                        } else {
+                            insert(v);
+                        }
+                    }
+                    return Value::Array(std::move(result));
+                }
+                default:
+                    return {};
+                }
+            }
+
             Value Query(const Node& n, Host* host) {
+                if (Builtin(n.query))
+                    return LocalQuery(n);
                 if (n.count == 0 && host == s.host) {
                     if (n.symbol == StateTimeSymbol())
                         return Value::Num(s.stateTime);
                     if (n.symbol == KeyFrameLerpSymbol())
                         return Value::Num(s.keyFrameLerpTime);
+                    double channel;
+                    if (s.queryValues && s.queryValues->Get(n.query, channel))
+                        return Value::Num(channel);
                 }
                 Args made;
                 if (!n.literalArgs) {
@@ -82,15 +153,16 @@ namespace molang::detail {
                 }
                 const Args& args = n.literalArgs ? ast.literalArgs[n.literalArgs - 1] : made;
                 if (!host)
-                    return Value::Num(0);
-                const bool cache =
-                    host == s.host && s.cacheQueries && n.count == 0 && !host->Volatile(SymbolName(n.symbol));
-                if (cache)
+                    return Value::Num(host == s.host && !n.count ? ClockValue(s, n.query) : 0);
+                bool cache = host == s.host && s.cacheQueries && n.count == 0;
+                if (cache) {
                     if (const Value* v = s.queryCache.Find(n.symbol))
                         return *v;
+                    cache = !host->Volatile(SymbolName(n.symbol));
+                }
                 Value out;
                 if (!host->QueryById(n.symbol, n.query, args, out))
-                    out = Value::Num(0);
+                    out = Value::Num(host == s.host && !n.count ? ClockValue(s, n.query) : 0);
                 if (cache)
                     s.queryCache.Store(n.symbol, out);
                 return out;
@@ -239,7 +311,7 @@ namespace molang::detail {
                 const bool fixed = text || r.kind == NodeKind::Number || Stored(right);
                 const Value* l = nullptr;
                 Value made;
-                if (fixed && Stored(left)) {
+                if (!narrow && fixed && Stored(left)) {
                     l = Find(left);
                 } else {
                     made = Eval(left);
@@ -268,7 +340,7 @@ namespace molang::detail {
                 case BinaryOp::Mul:
                     return l * r;
                 case BinaryOp::Div:
-                    return math::Div(l, r);
+                    return narrow ? bedrock::Divide(l, r) : math::Div(l, r);
                 case BinaryOp::Lt:
                     return l < r ? 1.0 : 0.0;
                 case BinaryOp::Gt:
@@ -282,6 +354,11 @@ namespace molang::detail {
 
             // Eval(id).n without building the value.
             double Number(NodeId id) {
+                const double v = RawNumber(id);
+                return narrow ? math::Binary32(v) : v;
+            }
+
+            double RawNumber(NodeId id) {
                 if (Stopped())
                     return 0;
                 const Node& n = ast[id];
@@ -328,12 +405,19 @@ namespace molang::detail {
                     return Truthy(ast.Kid(n, 0)) && Truthy(ast.Kid(n, 1));
                 if (Stored(id)) {
                     const Value* v = Find(id);
-                    return v && v->Truthy();
+                    return v && (narrow && v->IsNumber() ? math::Binary32(v->n) != 0 : v->Truthy());
                 }
                 return Eval(id).Truthy();
             }
 
             Value Eval(NodeId id) {
+                Value v = RawEval(id);
+                if (narrow && v.IsNumber())
+                    v.n = math::Binary32(v.n);
+                return v;
+            }
+
+            Value RawEval(NodeId id) {
                 if (Stopped())
                     return Value::Num(0);
                 const Node& n = ast[id];
@@ -404,6 +488,8 @@ namespace molang::detail {
                         a[i] = v;
                 }
                 using namespace math;
+                if (narrow)
+                    return bedrock::Eval(bedrock::Describe(static_cast<MathFn>(n.op)).op, n.aux, a[0], a[1], a[2], &s.random);
                 switch (static_cast<MathFn>(n.op)) {
                 case MathFn::Abs:
                     return std::fabs(a[0]);
@@ -581,6 +667,7 @@ namespace molang::detail {
             std::vector<std::pair<Symbol, Value>> temps;
             Value ret;
             int64_t budget;
+            bool narrow;
             int64_t maxLoop;
             int loopDepth = 0;
             bool returned = false, broke = false, continued = false, aborted = false;

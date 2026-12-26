@@ -10,6 +10,11 @@
 #include <limits>
 
 namespace molang::detail::math {
+    inline double Binary32(double value) {
+        const float rounded = static_cast<float>(value);
+        return std::isfinite(rounded) ? static_cast<double>(rounded) : 0.0;
+    }
+
     inline constexpr double kPi = 3.14159265358979323846;
     inline constexpr double kDeg = kPi / 180.0;
 

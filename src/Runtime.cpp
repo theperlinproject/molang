@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
@@ -379,20 +380,33 @@ namespace molang {
 
     // ---- QueryCache
 
-    const Value* QueryCache::Find(Symbol id) const {
-        for (const auto& [k, v] : entries)
-            if (k == id)
-                return &v;
-        return nullptr;
+    Value& QueryCache::Slot(Symbol id) {
+        if (entries.empty())
+            used = 0;
+        // The callback may have filled this slot during nested evaluation.
+        for (size_t j = 0; j < used; ++j)
+            if (entries[j].first == id)
+                return entries[j].second;
+        if (used == entries.size())
+            entries.emplace_back();
+        if (used <= UINT8_MAX)
+            indices[id & 15] = static_cast<uint8_t>(used);
+        entries[used].first = id;
+        return entries[used++].second;
     }
 
     void QueryCache::Store(Symbol id, const Value& value) {
-        for (auto& [k, v] : entries)
-            if (k == id) {
-                v = value;
-                return;
-            }
-        entries.emplace_back(id, value);
+        Value copy = value;
+        typed |= !copy.IsNumber();
+        Slot(id) = std::move(copy);
+    }
+
+    void QueryCache::StoreNumber(Symbol id, double value) {
+        auto& slot = Slot(id);
+        if (typed && !slot.IsNumber())
+            slot = Value::Num(value);
+        else
+            slot.n = value;
     }
 
     // ---- Scope
@@ -434,12 +448,32 @@ namespace molang {
     }
 
     Host::Status Host::QueryNumber(Symbol query, QueryCode code, std::span<const double> args, double& out) {
+        // Rotation and position channels commonly pass one axis by index.
+        if (args.size() == 1 && !std::signbit(args[0]) && (args[0] == 0 || args[0] == 1 || args[0] == 2)) {
+            static const Args axes[] = {{Value::Num(0)}, {Value::Num(1)}, {Value::Num(2)}};
+            Value result;
+            if (!QueryById(query, code, axes[static_cast<size_t>(args[0])], result))
+                return Status::Missing;
+            if (!result.IsNumber())
+                return Status::Other;
+            out = result.n;
+            return Status::Number;
+        }
+        // Lease the vector across the callback so nested evaluations cannot
+        // overwrite its arguments. Zero-argument queries skip TLS entirely.
         Args values;
-        values.reserve(args.size());
-        for (double a : args)
-            values.push_back(Value::Num(a));
+        static thread_local Args spare;
+        if (!args.empty()) {
+            values.swap(spare);
+            values.resize(args.size());
+            for (size_t i = 0; i < args.size(); ++i)
+                values[i].n = args[i];
+        }
         Value result;
-        if (!QueryById(query, code, values, result))
+        const bool found = QueryById(query, code, values, result);
+        if (!args.empty() && args.size() <= 32)
+            values.swap(spare);
+        if (!found)
             return Status::Missing;
         if (!result.IsNumber())
             return Status::Other;

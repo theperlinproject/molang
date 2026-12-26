@@ -1,5 +1,5 @@
 #include "Bytecode.hpp"
-#include "MathOps.hpp"
+#include "BedrockMath.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -85,7 +85,7 @@ namespace molang::detail {
             }
         }
 
-        double EvalBinary(BinaryOp op, double l, double r) {
+        double EvalBinary(BinaryOp op, double l, double r, bool narrow) {
             switch (op) {
             case BinaryOp::Add:
                 return l + r;
@@ -94,7 +94,7 @@ namespace molang::detail {
             case BinaryOp::Mul:
                 return l * r;
             case BinaryOp::Div:
-                return math::Div(l, r);
+                return narrow ? bedrock::Divide(l, r) : math::Div(l, r);
             case BinaryOp::Lt:
                 return l < r ? 1.0 : 0.0;
             case BinaryOp::Gt:
@@ -116,7 +116,7 @@ namespace molang::detail {
 
         class Analyzer {
         public:
-            explicit Analyzer(Ast& ast) : ast(ast) {}
+            Analyzer(Ast& ast, bool narrow) : ast(ast), narrow(narrow) {}
 
             bool Effects(NodeId id) const {
                 const Node& n = ast[id];
@@ -155,7 +155,7 @@ namespace molang::detail {
             void MakeNumber(NodeId id, double v) {
                 Node n;
                 n.kind = NodeKind::Number;
-                n.number = v;
+                n.number = narrow ? math::Binary32(v) : v;
                 ast.nodes[id] = n;
             }
 
@@ -180,7 +180,7 @@ namespace molang::detail {
                 switch (n.kind) {
                 case NodeKind::Binary:
                     if (isNum(0) && isNum(1))
-                        MakeNumber(id, EvalBinary(static_cast<BinaryOp>(n.op), num(0).number, num(1).number));
+                        MakeNumber(id, EvalBinary(static_cast<BinaryOp>(n.op), num(0).number, num(1).number, narrow));
                     break;
                 case NodeKind::Unary:
                     if (isNum(0)) {
@@ -203,7 +203,8 @@ namespace molang::detail {
                             args[i] = num(i).number;
                     }
                     if (all)
-                        MakeNumber(id, EvalMath(fn, n.aux, args));
+                        MakeNumber(id, narrow ? bedrock::Eval(bedrock::Describe(fn).op, n.aux, args[0], args[1], args[2])
+                                              : EvalMath(fn, n.aux, args));
                     break;
                 }
                 case NodeKind::And:
@@ -323,6 +324,7 @@ namespace molang::detail {
 
         private:
             Ast& ast;
+            bool narrow;
             int loopDepth = 0;
         };
 
@@ -344,6 +346,7 @@ namespace molang::detail {
                 : ast(ast), p(p), batch(batch), signature(signature) {
                 p.maxLoop = std::max(0, options.maxLoopIterations);
                 p.budget = options.maxTotalIterations;
+                p.narrow = options.bedrockNumbers;
             }
 
             bool Run() {
@@ -355,13 +358,18 @@ namespace molang::detail {
                 const Node& root = ast[ast.root];
                 const bool simpleValue = !ast.complex && root.count == 1 && ValueNode(ast.Kid(root, 0));
                 if (simpleValue) {
-                    Store(retReg, Emit(ast.Kid(root, 0)));
+                    const auto value = Emit(ast.Kid(root, 0));
+                    // A nested return jumps to the common result register.
+                    if (returns.empty() && !value.isConst)
+                        retReg = value.reg;
+                    else
+                        Store(retReg, value);
                 } else {
                     bool terminalReturn = false;
                     for (uint32_t i = 0; i < root.count && !failed; ++i) {
                         const NodeId id = ast.Kid(root, i);
-                        // Fall through to Ret so an unrolled loop can use the SIMD pass.
-                        if (unrolled && i + 1 == root.count && ast[id].kind == NodeKind::Return) {
+                        // Fall through to Ret without an unreachable implicit zero.
+                        if (i + 1 == root.count && ast[id].kind == NodeKind::Return) {
                             Store(retReg, Emit(ast.Kid(ast[id], 0)));
                             terminalReturn = true;
                         } else {
@@ -382,7 +390,7 @@ namespace molang::detail {
                 p.registers = nextReg;
                 for (const auto& [sym, v] : vars)
                     if (v.written)
-                        p.outputs.push_back({sym, v.reg, v.flag});
+                        p.outputs.push_back({sym, v.reg, v.flag, v.input});
                 return true;
             }
 
@@ -405,6 +413,7 @@ namespace molang::detail {
                 uint16_t reg = kNone;
                 uint16_t exists = kNone;
                 uint16_t flag = kNone;
+                uint16_t input = 0;
                 bool read = false;
                 bool written = false;
                 bool coalesced = false;
@@ -499,7 +508,8 @@ namespace molang::detail {
                     if (in.kind == kind && in.id == id && in.args == args)
                         return static_cast<int>(i);
                 }
-                signature->inputs.push_back({kind, id, std::move(args)});
+                const auto code = kind == BatchInput::Kind::Query ? ResolveQuery(SymbolName(id)) : QueryCode::Unknown;
+                signature->inputs.push_back({kind, id, std::move(args), code});
                 return static_cast<int>(signature->inputs.size() - 1);
             }
 
@@ -549,6 +559,10 @@ namespace molang::detail {
                         failed = true;
                     break;
                 case NodeKind::Query:
+                    if (Builtin(n.query)) {
+                        failed = true;
+                        return;
+                    }
                     if (!batch && TextArgs(n))
                         return;
                     if (batch)
@@ -587,7 +601,12 @@ namespace molang::detail {
                 for (auto& [sym, v] : vars) {
                     v.reg = NewReg();
                     if (batch) {
-                        Push(Op::Input, v.reg, static_cast<uint16_t>(SignatureInput(BatchInput::Kind::Variable, sym)));
+                        v.input = static_cast<uint16_t>(SignatureInput(BatchInput::Kind::Variable, sym));
+                        Push(Op::Input, v.reg, v.input);
+                        if (p.narrow && v.written) {
+                            v.flag = NewReg();
+                            EmitConst(v.flag, 0);
+                        }
                         continue;
                     }
                     const uint16_t index = VariableIndex(sym);
@@ -914,7 +933,7 @@ namespace molang::detail {
                     break;
                 }
                 // Fuse a*b+c into one instruction with two roundings.
-                if (o == Op::Add && !p.code.empty()) {
+                if (!p.narrow && o == Op::Add && !p.code.empty()) {
                     Insn& last = p.code.back();
                     const bool fresh = Here() > lastLabel;
                     if (fresh && last.op == Op::Mul && l.owned && last.d == a && a != b) {
@@ -953,130 +972,10 @@ namespace molang::detail {
                     }
                     return Reg(args[i]);
                 };
-                Op op;
-                int arity = 1;
-                switch (fn) {
-                case MathFn::Abs:
-                    op = Op::Abs;
-                    break;
-                case MathFn::Acos:
-                    op = Op::Acos;
-                    break;
-                case MathFn::Asin:
-                    op = Op::Asin;
-                    break;
-                case MathFn::Atan:
-                    op = Op::Atan;
-                    break;
-                case MathFn::Atan2:
-                    op = Op::Atan2;
-                    arity = 2;
-                    break;
-                case MathFn::Ceil:
-                    op = Op::Ceil;
-                    break;
-                case MathFn::Clamp:
-                    op = Op::Clamp;
-                    arity = 3;
-                    break;
-                case MathFn::CopySign:
-                    op = Op::CopySign;
-                    arity = 2;
-                    break;
-                case MathFn::Cos:
-                    op = Op::Cos;
-                    break;
-                case MathFn::Cosh:
-                    op = Op::Cosh;
-                    break;
-                case MathFn::DieRoll:
-                    op = Op::DieRoll;
-                    arity = 3;
-                    break;
-                case MathFn::DieRollInteger:
-                    op = Op::DieRollInteger;
-                    arity = 3;
-                    break;
-                case MathFn::Exp:
-                    op = Op::Exp;
-                    break;
-                case MathFn::Floor:
-                    op = Op::Floor;
-                    break;
-                case MathFn::HermiteBlend:
-                    op = Op::Hermite;
-                    break;
-                case MathFn::InverseLerp:
-                    op = Op::InverseLerp;
-                    arity = 3;
-                    break;
-                case MathFn::Lerp:
-                    op = Op::Lerp;
-                    arity = 3;
-                    break;
-                case MathFn::LerpRotate:
-                    op = Op::LerpRotate;
-                    arity = 3;
-                    break;
-                case MathFn::Ln:
-                    op = Op::Ln;
-                    break;
-                case MathFn::Max:
-                    op = Op::Max;
-                    arity = 2;
-                    break;
-                case MathFn::Min:
-                    op = Op::Min;
-                    arity = 2;
-                    break;
-                case MathFn::MinAngle:
-                    op = Op::MinAngle;
-                    break;
-                case MathFn::Mod:
-                    op = Op::Mod;
-                    arity = 2;
-                    break;
-                case MathFn::Pow:
-                    op = Op::Pow;
-                    arity = 2;
-                    break;
-                case MathFn::Random:
-                    op = Op::Random;
-                    arity = 2;
-                    break;
-                case MathFn::RandomInteger:
-                    op = Op::RandomInteger;
-                    arity = 2;
-                    break;
-                case MathFn::Round:
-                    op = Op::Round;
-                    break;
-                case MathFn::Sign:
-                    op = Op::Sign;
-                    break;
-                case MathFn::Sin:
-                    op = Op::Sin;
-                    break;
-                case MathFn::Sinh:
-                    op = Op::Sinh;
-                    break;
-                case MathFn::Sqrt:
-                    op = Op::Sqrt;
-                    break;
-                case MathFn::Tanh:
-                    op = Op::Tanh;
-                    break;
-                case MathFn::Trunc:
-                    op = Op::Trunc;
-                    break;
-                case MathFn::Ease:
-                    op = Op::Ease;
-                    arity = 3;
-                    break;
-                default:
-                    for (auto& a : args)
-                        Free(a);
-                    return {kNone, false, true, 0};
+                const auto [op, arity] = bedrock::Describe(fn);
+                if (op == Op::Count) {
+                    failed = true;
+                    return {};
                 }
                 if (MathIsRandom(fn))
                     p.random = true;
@@ -1271,7 +1170,6 @@ namespace molang::detail {
                     if (failed)
                         return;
                     if (Unroll(ast[ast.Kid(n, 0)], start, bodyStart)) {
-                        unrolled = true;
                         loops.pop_back();
                         freeRegs.push_back(count);
                         return;
@@ -1307,7 +1205,6 @@ namespace molang::detail {
             std::vector<size_t> returns;
             std::vector<LoopFrame> loops;
             size_t loopCount = 0;
-            bool unrolled = false;
             uint16_t nextReg = 0;
             uint16_t retReg = 0;
             uint16_t lastLabel = 0;
@@ -1374,7 +1271,7 @@ namespace molang::detail {
                         r = a * b;
                         break;
                     case Op::Div:
-                        r = Div(a, b);
+                        r = p.narrow ? bedrock::Divide(a, b) : Div(a, b);
                         break;
                     case Op::AddK:
                         r = a + p.constants[i.b];
@@ -1386,7 +1283,7 @@ namespace molang::detail {
                         r = p.constants[i.b] - a;
                         break;
                     case Op::DivK:
-                        r = a / p.constants[i.b];
+                        r = p.narrow ? bedrock::Divide(a, p.constants[i.b]) : a / p.constants[i.b];
                         break;
                     case Op::MulAdd:
                         r = a * b;
@@ -1459,13 +1356,13 @@ namespace molang::detail {
                             known[i.d] = -1;
                             continue;
                         }
-                        r = EvalMath(fn, i.aux, args);
+                        r = p.narrow ? bedrock::Eval(i.op, i.aux, a, b, c) : EvalMath(fn, i.aux, args);
                     }
                     }
                     const uint16_t d = i.d;
                     i = Insn{Op::Const};
                     i.d = d;
-                    i.a = konst(r);
+                    i.a = konst(p.narrow ? math::Binary32(r) : r);
                     known[d] = i.a;
                     continue;
                 }
@@ -1596,6 +1493,7 @@ namespace molang::detail {
         std::unique_ptr<KernelProgram> Lower(const Program& p) {
             auto k = std::make_unique<KernelProgram>();
             k->inputs = p.inputs;
+            k->narrow = p.narrow;
             // Inputs and constants map to read-only slots; other values get
             // scratch slots by linear scan. A value's lifetime ends at its last
             // use, following moves, so its slot can be reused in place.
@@ -1702,13 +1600,6 @@ namespace molang::detail {
                 h *= 0x100000001b3ull;
             }
             return h;
-        }
-
-        bool GpuOps(const KernelProgram& k) {
-            for (const auto& i : k.code)
-                if (IsCallOp(i.op) || IsRandomOp(i.op))
-                    return false;
-            return true;
         }
 
         // Expressions stay loaded for as long as their pack.
@@ -1849,15 +1740,30 @@ namespace molang::detail {
                 FoldConstants(*program);
                 RemoveTrivialJumps(*program);
                 program->inputs = static_cast<uint16_t>(plan->signature.inputs.size());
+                // Gathering evaluates each distinct input once. A conditional,
+                // repeated or looped callback must keep its original call order.
+                if (traits.readsQueries || traits.readsContext) {
+                    size_t reads = 0;
+                    bool branches = false;
+                    for (const auto& insn : scalar->code) {
+                        if (insn.op == Op::Query || insn.op == Op::Context || insn.op == Op::ContextExists)
+                            ++reads;
+                        branches |= IsJump(insn.op);
+                    }
+                    size_t distinct = 0;
+                    for (const auto& input : plan->signature.inputs)
+                        if (input.kind == BatchInput::Kind::Query || input.kind == BatchInput::Kind::Context)
+                            ++distinct;
+                    plan->ordered = reads != distinct || (reads && branches);
+                }
                 program->jumpFree = std::none_of(program->code.begin(), program->code.end(), [](const Insn& i) {
                     return IsJump(i.op) || i.op == Op::Tick;
                 });
                 for (const auto& o : program->outputs)
                     plan->signature.outputs.push_back(o.id);
-                if (program->jumpFree) {
+                if (program->jumpFree && (!program->narrow || program->outputs.empty())) {
                     OptimizeStraightLine(*program);
                     plan->kernel = Lower(*program);
-                    plan->gpuEligible = !traits.loops && GpuOps(*plan->kernel);
                 }
                 plan->program = std::move(program);
             }
@@ -1875,7 +1781,11 @@ namespace molang::detail {
         c->canonical = std::move(parsed.canonical);
         c->hash = Fnv(c->canonical);
         c->ast = std::move(parsed.ast);
-        Analyzer analyzer(c->ast);
+        if (options.bedrockNumbers)
+            for (auto& node : c->ast.nodes)
+                if (node.kind == NodeKind::Number)
+                    node.number = math::Binary32(node.number);
+        Analyzer analyzer(c->ast, options.bedrockNumbers);
         analyzer.Fold(c->ast.root, true);
         analyzer.Collect(c->ast.root, c->traits);
 
@@ -1904,6 +1814,30 @@ namespace molang::detail {
                 RemoveDeadCode(*scalar);
                 Trim(scalar->code, scalar->constants, scalar->variables, scalar->contexts, scalar->queries,
                      scalar->outputs);
+                if (scalar->code.size() == 2 && scalar->code[0].d == scalar->code[1].a &&
+                    scalar->code[1].op == Op::Ret && scalar->outputs.empty())
+                    scalar->direct = scalar->code[0].op;
+                const auto& ops = scalar->code;
+                if (ops.size() == 3 && ops[0].op == Op::Const && ops[1].op == Op::Query &&
+                    ops[1].aux == 1 && ops[1].b == ops[0].d && ops[2].op == Op::Ret &&
+                    ops[2].a == ops[1].d && scalar->outputs.empty())
+                    scalar->direct = Op::Input; // a query with one literal numeric argument
+                if (ops.size() == 4 && ops[0].op == Op::Query && ops[1].op == Op::Query &&
+                    !scalar->queries[ops[0].a].argc && !scalar->queries[ops[1].a].argc &&
+                    (ops[2].op == Op::Add || ops[2].op == Op::Sub || ops[2].op == Op::Mul) &&
+                    ops[2].a == ops[0].d && ops[2].b == ops[1].d && ops[3].op == Op::Ret &&
+                    ops[3].a == ops[2].d && scalar->outputs.empty())
+                    scalar->direct = ops[2].op;
+                if (ops.size() == 5 && ops[0].op == Op::Query && !scalar->queries[ops[0].a].argc &&
+                    ops[1].op == Op::Const && ops[2].op == Op::Const && ops[3].op == Op::Select &&
+                    ops[3].a == ops[0].d && ops[3].b == ops[1].d && ops[3].c == ops[2].d &&
+                    ops[4].op == Op::Ret && ops[4].a == ops[3].d && scalar->outputs.empty())
+                    scalar->direct = Op::Select;
+                if (ops.size() == 4 && scalar->narrow && ops[0].op == Op::Const &&
+                    ops[1].op == Op::Const && ops[2].op == Op::Random &&
+                    ops[0].d != ops[1].d && ops[2].a == ops[0].d && ops[2].b == ops[1].d &&
+                    ops[3].op == Op::Ret && ops[3].a == ops[2].d && scalar->outputs.empty())
+                    scalar->direct = Op::Random;
                 c->scalar = std::move(scalar);
             } else if (!c->ast.complex && root.count == 1) {
                 const Node& value = c->ast[c->ast.Kid(root, 0)];

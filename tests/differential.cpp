@@ -136,15 +136,16 @@ int main(int argc, char** argv) {
     rng.seed(argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 20261217);
     constexpr size_t lanes = 37;
     molang::EnableStatistics(true);
-    auto gpu = molang::gpu::CreateOpenCLDevice(true);
     std::printf("simd kernels:");
     for (const auto& k : molang::diagnostics::SimdKernels())
         std::printf(" %s", k.c_str());
-    std::printf("; selected %s; gpu %s\n", molang::SelectedSimd(), gpu ? gpu->Name() : "none");
-    size_t batchable = 0, kernels = 0, jitted = 0, gpuRuns = 0, bailouts = 0;
+    std::printf("; selected %s\n", molang::SelectedSimd());
+    size_t batchable = 0, kernels = 0, jitted = 0, bailouts = 0;
     for (int p = 0; p < programs && failures < 20; ++p) {
         const std::string text = Program();
-        auto expr = molang::Expr::Parse(text);
+        molang::CompileOptions options;
+        options.bedrockNumbers = !(argc > 3 && std::string_view(argv[3]) == "--double");
+        auto expr = molang::Expr::Parse(text, options);
         if (!expr->Ok()) {
             Fail("generated program did not parse: " + text + " (" + expr->Error() + ")");
             continue;
@@ -252,10 +253,8 @@ int main(int argc, char** argv) {
             any |= check(k.c_str(), [&](auto& c, auto& r) { return molang::diagnostics::RunSimdKernel(*expr, k, c, r); });
         kernels += any;
         jitted += check("jit", [&](auto& c, auto& r) { return expr->EvaluateColumns(c, r, Backend::JIT); });
-        if (gpu)
-            gpuRuns += check("opencl", [&](auto& c, auto& r) { return gpu->Dispatch(*expr, c, r); });
     }
-    std::printf("%d programs, %zu batchable, %zu SIMD kernels, %zu JIT, %zu OpenCL, %zu VM fallbacks\n", programs,
-                batchable, kernels, jitted, gpuRuns, bailouts);
+    std::printf("%d programs, %zu batchable, %zu SIMD kernels, %zu JIT, %zu VM fallbacks\n", programs,
+                batchable, kernels, jitted, bailouts);
     return Finish("differential");
 }

@@ -54,4 +54,31 @@ namespace molang::detail {
         _mm256_zeroupper();
     }
 }
+#include "FloatTile.hpp"
+namespace {
+    struct FloatOps {
+        using T = __m512;
+        static constexpr size_t width = 16;
+        static T load(const float* p) { return _mm512_loadu_ps(p); }
+        static void store(float* p,T x) { _mm512_storeu_ps(p,x); }
+        static T splat(float k) { return _mm512_set1_ps(k); }
+        static T add(T x,T y) { return _mm512_add_ps(x,y); }
+        static T sub(T x,T y) { return _mm512_sub_ps(x,y); }
+        static T mul(T x,T y) { return _mm512_mul_ps(x,y); }
+        static T low(T x,T y) { return _mm512_min_ps(y,x); }
+        static T high(T x,T y) { return _mm512_max_ps(y,x); }
+        static T finite(T x) {
+            return _mm512_maskz_mov_ps(_mm512_cmp_ps_mask(_mm512_abs_ps(x),splat(std::numeric_limits<float>::max()),_CMP_LE_OQ),x);
+        }
+        static T divide(T x,T y) {
+            auto ok = _mm512_cmp_ps_mask(_mm512_abs_ps(y),splat(std::numeric_limits<float>::epsilon()),_CMP_GE_OQ);
+            return _mm512_maskz_div_ps(ok,x,y);
+        }
+    };
+}
+namespace molang::detail {
+    size_t FloatAvx512(Op op,float* dst,const float* a,const float* b,const float* c,float k,size_t n) {
+        return FloatPrefix<FloatOps>(op,dst,a,b,c,k,n);
+    }
+}
 #endif

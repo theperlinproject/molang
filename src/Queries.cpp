@@ -19,7 +19,7 @@ namespace molang {
             return answer(usingItem);
         if (name == "main_hand_item_max_duration")
             return answer(offhand ? 0 : maxTicks);
-        // 26.70 scales both of these queries by 20, unlike the legacy tick counters
+        // 26.51 scales both of these queries by 20, unlike the legacy tick counters
         // and the corrected remaining-time query.
         if (name == "item_max_use_duration")
             return answer(maxTicks * 20.0);
@@ -47,30 +47,34 @@ namespace molang {
     }
 
     QueryCode ResolveQuery(std::string_view name) {
-        static constexpr std::pair<std::string_view, QueryCode> kCodes[] = {
-            {"anim_time", QueryCode::AnimTime},
-            {"life_time", QueryCode::LifeTime},
-            {"modified_distance_moved", QueryCode::ModifiedDistanceMoved},
-            {"walk_distance", QueryCode::WalkDistance},
-            {"modified_move_speed", QueryCode::ModifiedMoveSpeed},
-            {"ground_speed", QueryCode::GroundSpeed},
-            {"vertical_speed", QueryCode::VerticalSpeed},
-            {"delta_time", QueryCode::DeltaTime},
-            {"frame_alpha", QueryCode::FrameAlpha},
-            {"yaw_speed", QueryCode::YawSpeed},
-            {"time_of_day", QueryCode::TimeOfDay},
-            {"is_on_ground", QueryCode::IsOnGround},
-            {"is_alive", QueryCode::IsAlive},
-            {"is_moving", QueryCode::IsMoving},
-            {"is_first_person", QueryCode::IsFirstPerson},
-            {"head_x_rotation", QueryCode::HeadXRotation},
-            {"head_y_rotation", QueryCode::HeadYRotation},
-            {"body_y_rotation", QueryCode::BodyYRotation},
+        // Precompute an open-addressed index without startup allocation.
+        static constexpr std::string_view names[] = {
+#define MOLANG_QUERY(code, text) text,
+#include "molang/QueryList.inc"
+#undef MOLANG_QUERY
         };
-        for (const auto& [n, code] : kCodes)
-            if (n == name)
-                return code;
+        static_assert(std::size(names) == static_cast<size_t>(QueryCode::Count));
+        constexpr auto bucket = [](std::string_view key) {
+            uint32_t hash = 2166136261u;
+            for (unsigned char ch : key)
+                hash = (hash ^ ch) * 16777619u;
+            return hash & 1023u;
+        };
+        static constexpr auto table = [bucket] {
+            std::array<uint16_t, 1024> slots{};
+            for (uint16_t i = 0; i < std::size(names); ++i) {
+                auto pos = bucket(names[i]);
+                while (slots[pos])
+                    pos = (pos + 1) & 1023u;
+                slots[pos] = i + 1;
+            }
+            return slots;
+        }();
+        for (auto pos = bucket(name); table[pos]; pos = (pos + 1) & 1023u) {
+            const auto i = table[pos] - 1;
+            if (names[i] == name)
+                return static_cast<QueryCode>(i);
+        }
         return QueryCode::Unknown;
     }
-
 }

@@ -8,18 +8,31 @@
 namespace molang::gpu {
     enum class Language : uint8_t { OpenCL, GLSL, HLSL };
 
-    // Compute kernel source for an expression's batch program, or an empty
-    // string when the expression cannot run on the GPU with results identical
-    // to the CPU backends. Transcendental functions and random numbers always
-    // stay on the CPU. GLSL and HLSL additionally exclude operations whose
-    // double precision is not guaranteed to be correctly rounded (division and
-    // square root) or is unavailable (rounding in HLSL).
-    //
-    // Buffer layout, for N lanes padded to `stride`:
-    //   binding 0 (read):  input i of lane k at [i * stride + k]
-    //   binding 1 (write): result at [k], output o at [(o + 1) * stride + k]
-    //   push constant / argument: uint count, uint stride
-    // Entry point "molang_eval"; local size 64.
+    // A function to be linked into an existing graphics stage. All parameters
+    // are scalars, in signature order, followed by one out float per channel.
+    struct DrawProgram {
+        std::vector<BatchInput> inputs;
+        std::string source;
+        std::string error;
+        size_t outputs = 0;
+        size_t operations = 0;
+        explicit operator bool() const { return !source.empty(); }
+    };
+
+    // Compile once per material variant. Repeated requests for the same
+    // expression handles share the immutable generated program.
+    MOLANG_API std::shared_ptr<const DrawProgram> CompileDraw(
+        std::span<const ExprPtr> channels, Language language, bool allowNativeMath = false);
+
+    // A fixed vertex variant consumes one normalized input, a multiplier and
+    // a bias. Only accept bytecode matching that order, without reassociation.
+    struct LinearChannel {
+        Symbol input = NoSymbol;
+        float multiplier = 1, bias = 0;
+    };
+    MOLANG_API std::optional<LinearChannel> CompileUnitLinear(const Expr& expr);
+
+    // Compatibility surface only. The library emits no compute kernels.
     MOLANG_API std::string EmitKernel(const Expr& expr, Language language);
 
     class MOLANG_API Device {
@@ -44,15 +57,11 @@ namespace molang::gpu {
                                                 std::span<double> result);
     };
 
-    // Whether the OpenCL loader was compiled for this platform. OpenCL itself
-    // is loaded at run time, so no SDK or driver is needed to build or run.
+    // Retired loader. These return false and nullptr.
     MOLANG_API bool OpenCLCompiled();
-    // Opens the first OpenCL device with double precision. Software devices
-    // are only returned when allowed (for correctness testing).
     MOLANG_API std::shared_ptr<Device> CreateOpenCLDevice(bool allowSoftware = false);
 
-    // Device used by Backend::GPU and considered by Backend::Automatic. Hosts
-    // that already own a graphics device can install their own implementation.
+    // An explicit host-owned device may still be stored for legacy callers.
     MOLANG_API void SetDefaultDevice(std::shared_ptr<Device> device);
     MOLANG_API std::shared_ptr<Device> DefaultDevice();
 }

@@ -55,4 +55,29 @@ namespace molang::detail {
         RunTileImpl<Neon>(code, count, imm, slots, n);
     }
 }
+#include "FloatTile.hpp"
+namespace {
+    struct FloatOps {
+        using T = float32x4_t;
+        static constexpr size_t width = 4;
+        static T load(const float* p) { return vld1q_f32(p); }
+        static void store(float* p,T x) { vst1q_f32(p,x); }
+        static T splat(float k) { return vdupq_n_f32(k); }
+        static T add(T x,T y) { return vaddq_f32(x,y); }
+        static T sub(T x,T y) { return vsubq_f32(x,y); }
+        static T mul(T x,T y) { return vmulq_f32(x,y); }
+        static T low(T x,T y) { return vbslq_f32(vcltq_f32(y,x),y,x); }
+        static T high(T x,T y) { return vbslq_f32(vcltq_f32(x,y),y,x); }
+        static T finite(T x) { return vbslq_f32(vcleq_f32(vabsq_f32(x),splat(std::numeric_limits<float>::max())),x,splat(0)); }
+        static T divide(T x,T y) {
+            auto ok = vcgeq_f32(vabsq_f32(y),splat(std::numeric_limits<float>::epsilon()));
+            return vbslq_f32(ok,vdivq_f32(x,vbslq_f32(ok,y,splat(1))),splat(0));
+        }
+    };
+}
+namespace molang::detail {
+    size_t FloatNeon(Op op,float* dst,const float* a,const float* b,const float* c,float k,size_t n) {
+        return FloatPrefix<FloatOps>(op,dst,a,b,c,k,n);
+    }
+}
 #endif

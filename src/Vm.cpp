@@ -1,5 +1,5 @@
 #include "Bytecode.hpp"
-#include "MathOps.hpp"
+#include "BedrockMath.hpp"
 
 #include <algorithm>
 #include <array>
@@ -171,7 +171,7 @@ namespace molang::detail {
         r[i.d] = r[i.a] * r[i.b];                                                                                  \
         break;                                                                                                     \
     case Op::Div:                                                                                                  \
-        r[i.d] = r[i.b] != 0 ? r[i.a] / r[i.b] : 0.0;                                                              \
+        r[i.d] = narrow ? bedrock::Divide(r[i.a], r[i.b]) : math::Div(r[i.a], r[i.b]);                                                              \
         break;                                                                                                     \
     case Op::AddK:                                                                                                 \
         r[i.d] = r[i.a] + K[i.b];                                                                                  \
@@ -183,7 +183,7 @@ namespace molang::detail {
         r[i.d] = K[i.b] - r[i.a];                                                                                  \
         break;                                                                                                     \
     case Op::DivK:                                                                                                 \
-        r[i.d] = r[i.a] / K[i.b];                                                                                  \
+        r[i.d] = narrow ? bedrock::Divide(r[i.a], K[i.b]) : r[i.a] / K[i.b];                                                                                  \
         break;                                                                                                     \
     case Op::MulAdd: {                                                                                             \
         const double m = r[i.a] * r[i.b];                                                                          \
@@ -230,14 +230,16 @@ namespace molang::detail {
         r[i.d] = std::min(std::max(r[i.a], r[i.b]), r[i.c]);                                                       \
         break;                                                                                                     \
     case Op::Lerp:                                                                                                 \
-        r[i.d] = r[i.a] + (r[i.b] - r[i.a]) * r[i.c];                                                              \
+        r[i.d] = narrow ? bedrock::Lerp(r[i.a], r[i.b], r[i.c]) : math::Lerp(r[i.a], r[i.b], r[i.c]);                                                              \
         break;
 
         double LoopCount(double v, int maxLoop) {
             return static_cast<double>(std::clamp<int64_t>(math::ToInt(v), 0, maxLoop));
         }
 
-        Status Execute(const Program& p, Scope& s, double* r, double& result) {
+        template<bool narrow> using Register = std::conditional_t<narrow, float, double>;
+
+        template<bool narrow> Status Execute(const Program& p, Scope& s, Register<narrow>* r, double& result) {
             const double* K = p.constants.data();
             const Insn* code = p.code.data();
             Random random;
@@ -253,6 +255,12 @@ namespace molang::detail {
                     break;
                 case Op::Var: {
                     const Value* v = s.FindVariable(p.variables[i.a]);
+                    // The compiler places the existence check for ?? immediately
+                    // after its load. Reuse the lookup, including parent fallback.
+                    if (code[pc].op == Op::VarExists && code[pc].a == i.a) {
+                        r[code[pc].d] = v ? 1.0 : 0.0;
+                        ++pc;
+                    }
                     if (!v) {
                         r[i.d] = 0;
                     } else if (v->IsNumber()) {
@@ -280,21 +288,9 @@ namespace molang::detail {
                 }
                 case Op::Query: {
                     const QuerySite& q = p.queries[i.a];
-                    if (!s.host) {
-                        r[i.d] = 0;
-                        break;
-                    }
-                    const bool cache = s.cacheQueries && q.argc == 0 && !s.host->Volatile(SymbolName(q.id));
-                    if (cache)
-                        if (const Value* v = s.queryCache.Find(q.id)) {
-                            if (!v->IsNumber())
-                                return Status::Bailout;
-                            r[i.d] = v->n;
-                            break;
-                        }
                     if (q.literal) {
                         Value out;
-                        if (!s.host->QueryById(q.id, q.code, *q.literal, out)) {
+                        if (!s.host || !s.host->QueryById(q.id, q.code, *q.literal, out)) {
                             r[i.d] = 0;
                             break;
                         }
@@ -303,19 +299,20 @@ namespace molang::detail {
                         r[i.d] = out.n;
                         break;
                     }
-                    double out = 0;
-                    switch (s.host->QueryNumber(q.id, q.code, std::span<const double>(r + i.b, q.argc), out)) {
-                    case Host::Status::Missing:
-                        out = 0;
-                        [[fallthrough]];
-                    case Host::Status::Number:
-                        if (cache)
-                            s.queryCache.Store(q.id, Value::Num(out));
-                        r[i.d] = out;
-                        break;
-                    case Host::Status::Other:
+                    double answer;
+                    if (!q.argc) {
+                        if (ReadQuery(s, q.id, q.code, {}, answer) == Host::Status::Other)
+                            return Status::Bailout;
+                    } else if constexpr (narrow) {
+                        double args[32];
+                        for (unsigned j = 0; j < q.argc; ++j)
+                            args[j] = r[i.b + j];
+                        if (ReadQuery(s, q.id, q.code, {args, q.argc}, answer) == Host::Status::Other)
+                            return Status::Bailout;
+                    } else if (ReadQuery(s, q.id, q.code, {r + i.b, q.argc}, answer) == Host::Status::Other) {
                         return Status::Bailout;
                     }
+                    r[i.d] = answer;
                     break;
                 }
                 case Op::This:
@@ -335,18 +332,18 @@ namespace molang::detail {
                         result = 0;
                         goto commit;
                     }
-                    break;
+                    continue;
                 case Op::Jmp:
                     pc = i.a;
-                    break;
+                    continue;
                 case Op::Jz:
                     if (r[i.b] == 0)
                         pc = i.a;
-                    break;
+                    continue;
                 case Op::Jnz:
                     if (r[i.b] != 0)
                         pc = i.a;
-                    break;
+                    continue;
                 case Op::Ret:
                     result = r[i.a];
                     goto commit;
@@ -355,9 +352,17 @@ namespace molang::detail {
                     break;
                     MOLANG_FAST_OPS(r, K)
                 default:
-                    r[i.d] = Arith(i, r, K, &random);
+                    if constexpr (narrow) {
+                        const int count = bedrock::Arity(i.op);
+                        r[i.d] = bedrock::Eval(i.op, i.aux, r[i.a], count > 1 ? r[i.b] : 0.f,
+                                               count > 2 ? r[i.c] : 0.f, &random);
+                    } else {
+                        r[i.d] = Arith(i, r, K, &random);
+                    }
                     break;
                 }
+                if constexpr (narrow)
+                    r[i.d] = bedrock::Finite(r[i.d]);
             }
         commit:
             for (const auto& o : p.outputs)
@@ -369,21 +374,95 @@ namespace molang::detail {
         }
     }
 
-    Status RunScalar(const Program& p, Scope& scope, double& result) {
+    template<bool narrow> static Status Run(const Program& p, Scope& scope, double& result) {
         if (p.registers <= kStackRegisters) {
-            std::array<double, kStackRegisters> r;
-            return Execute(p, scope, r.data(), result);
+            std::array<Register<narrow>, kStackRegisters> r;
+            return Execute<narrow>(p, scope, r.data(), result);
         }
-        std::vector<double> r(p.registers);
-        return Execute(p, scope, r.data(), result);
+        // Keep nested host evaluations independent of an active register file.
+        thread_local std::vector<Register<narrow>> spare;
+        std::vector<Register<narrow>> r;
+        r.swap(spare);
+        if (r.size() < p.registers)
+            r.resize(p.registers);
+        auto status = Execute<narrow>(p, scope, r.data(), result);
+        if (r.capacity() > spare.capacity())
+            r.swap(spare);
+        return status;
     }
 
-    void RunBatchScalar(const Program& p, const BatchColumns& columns, std::span<double> result, size_t begin,
+    Status RunScalar(const Program& p, Scope& scope, double& result) {
+        // Common animation channels need no register file or dispatch loop.
+        switch (p.direct) {
+        case Op::Random: {
+            if (p.code.size() != 4)
+                return p.narrow ? Run<true>(p, scope, result) : Run<false>(p, scope, result);
+            const float a = bedrock::Finite(static_cast<float>(p.constants[p.code[0].a]));
+            const float b = bedrock::Finite(static_cast<float>(p.constants[p.code[1].a]));
+            result = bedrock::Finite(bedrock::Eval(Op::Random, 0, a, b, 0, &scope.random));
+            return Status::Ok;
+        }
+        case Op::Var: {
+            const auto* value = scope.FindVariable(p.variables[p.code.front().a]);
+            if (value && !value->IsNumber())
+                return Status::Bailout;
+            result = value ? value->n : 0;
+            break;
+        }
+        case Op::Input: {
+            const auto& site = p.queries[p.code[1].a];
+            const auto* arg = &p.constants[p.code[0].a];
+            if (ReadQuery(scope, site.id, site.code, {arg, 1}, result) == Host::Status::Other)
+                return Status::Bailout;
+            break;
+        }
+        case Op::Add:
+        case Op::Sub:
+        case Op::Mul: {
+            const auto& a = p.queries[p.code[0].a];
+            const auto& b = p.queries[p.code[1].a];
+            double x, y;
+            if (ReadQuery(scope, a.id, a.code, {}, x) == Host::Status::Other ||
+                ReadQuery(scope, b.id, b.code, {}, y) == Host::Status::Other)
+                return Status::Bailout;
+            if (p.narrow) {
+                x = math::Binary32(x);
+                y = math::Binary32(y);
+            }
+            result = p.direct == Op::Add ? x + y : p.direct == Op::Mul ? x * y : x - y;
+            break;
+        }
+        case Op::Select:
+        case Op::Query: {
+            const auto& site = p.queries[p.code.front().a];
+            if (site.argc)
+                return p.narrow ? Run<true>(p, scope, result) : Run<false>(p, scope, result);
+            if (ReadQuery(scope, site.id, site.code, {}, result) == Host::Status::Other)
+                return Status::Bailout;
+            if (p.direct == Op::Select) {
+                const double condition = p.narrow ? math::Binary32(result) : result;
+                result = p.constants[p.code[condition != 0 ? 1 : 2].a];
+                return Status::Ok;
+            }
+            break;
+        }
+        case Op::This: result = scope.thisValue; break;
+        case Op::StateTime: result = scope.stateTime; break;
+        case Op::KeyFrameLerpTime: result = scope.keyFrameLerpTime; break;
+        default:
+            return p.narrow ? Run<true>(p, scope, result) : Run<false>(p, scope, result);
+        }
+        if (p.narrow)
+            result = math::Binary32(result);
+        return Status::Ok;
+    }
+
+    template<bool narrow> static void RunColumns(const Program& p, const BatchColumns& columns, std::span<double> result, size_t begin,
                         size_t end) {
-        thread_local std::vector<double> storage;
+        thread_local std::vector<Register<narrow>> storage;
         if (storage.size() < p.registers)
             storage.resize(p.registers);
-        double* r = storage.data();
+        auto* r = storage.data();
         const double* K = p.constants.data();
         const Insn* code = p.code.data();
         for (size_t lane = begin; lane < end; ++lane) {
@@ -397,7 +476,7 @@ namespace molang::detail {
                     r[i.d] = K[i.a];
                     continue;
                 case Op::Input:
-                    r[i.d] = columns.inputs[i.a][lane];
+                    r[i.d] = narrow ? math::Binary32(columns.inputs[i.a][lane]) : columns.inputs[i.a][lane];
                     continue;
                 case Op::LoopCount:
                     r[i.d] = LoopCount(r[i.a], p.maxLoop);
@@ -424,16 +503,34 @@ namespace molang::detail {
                     goto done;
                     MOLANG_FAST_OPS(r, K)
                 default:
-                    r[i.d] = Arith(i, r, K, nullptr);
+                    if constexpr (narrow) {
+                        const int count = bedrock::Arity(i.op);
+                        r[i.d] = bedrock::Eval(i.op, i.aux, r[i.a], count > 1 ? r[i.b] : 0.f,
+                                               count > 2 ? r[i.c] : 0.f, nullptr);
+                    } else {
+                        r[i.d] = Arith(i, r, K, nullptr);
+                    }
                     break;
                 }
+                if constexpr (narrow)
+                    r[i.d] = bedrock::Finite(r[i.d]);
                 continue;
             done:
                 break;
             }
             result[lane] = value;
-            for (size_t o = 0; o < p.outputs.size(); ++o)
-                columns.outputs[o][lane] = r[p.outputs[o].reg];
+            for (size_t o = 0; o < p.outputs.size(); ++o) {
+                const auto& out = p.outputs[o];
+                columns.outputs[o][lane] = narrow && !r[out.flag] ? columns.inputs[out.input][lane] : r[out.reg];
+            }
         }
+    }
+
+    void RunBatchScalar(const Program& p, const BatchColumns& columns, std::span<double> result, size_t begin,
+                        size_t end) {
+        if (p.narrow)
+            RunColumns<true>(p, columns, result, begin, end);
+        else
+            RunColumns<false>(p, columns, result, begin, end);
     }
 }

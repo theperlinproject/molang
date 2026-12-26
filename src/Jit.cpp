@@ -1,6 +1,7 @@
 #include "Bytecode.hpp"
 
 #include <bit>
+#include <limits>
 #include <cstring>
 #include <vector>
 
@@ -29,11 +30,11 @@ namespace molang::detail {
     double KernelScalar(Op op, uint8_t aux, double a, double b, double c);
 
     struct JitArgs {
-        const double* const* inputs;
-        double* const* outputs;
-        double* result;
-        const double* constants;
-        uint64_t bytes; // lanes * 8, a multiple of 32
+        const void* inputs;
+        const void* outputs;
+        void* result;
+        const void* constants;
+        uint64_t bytes; // full 32-byte vectors only
     };
 
     struct JitCode {
@@ -41,6 +42,7 @@ namespace molang::detail {
         size_t size = 0;
         void (*entry)(const JitArgs*) = nullptr;
         std::vector<double> constants; // builtins, kernel constants, immediates
+        std::vector<float> floats;
         ~JitCode();
     };
 
@@ -221,6 +223,87 @@ namespace molang::detail {
 
         // Builtin constants at the start of the constant area.
         enum Builtin { kOne, kZero, kSign, kHalf, kThree, kTwo, kBuiltins };
+
+        // Leaf kernel. The three temporary registers are disjoint from all
+        // live slots, including a destination sharing its last source's slot.
+        // Stay within the volatile register set on both ABIs.
+        bool FloatBody(const KernelProgram& k, JitCode& code, std::vector<uint8_t>& bytes) {
+#ifdef _WIN32
+            constexpr int arg = RCX, limit = 6;
+#else
+            constexpr int arg = RDI, limit = 16;
+#endif
+            if (k.scratch > limit - 5 || k.code.empty() || k.code.size() > 256)
+                return false;
+            Asm a;
+            auto& pool = code.floats;
+            pool = {-0.f, std::numeric_limits<float>::infinity()};
+            for (double x : k.constants) pool.push_back(static_cast<float>(x));
+            for (double x : k.immediates) pool.push_back(static_cast<float>(x));
+            a.MovLoad(R8, {arg, -1, 0});
+            a.MovLoad(R9, {arg, -1, 8});
+            a.MovLoad(R10, {arg, -1, 24});
+            a.MovLoad(R11, {arg, -1, 32});
+            a.XorReg32(RDX);
+            auto broadcast = [&](int dst, size_t index) {
+                a.VOpMem(0x18, dst, 0, {R10, -1, static_cast<int32_t>(index * 4)}, 2, 1);
+            };
+            broadcast(3, 0);
+            broadcast(4, 1);
+            // Clear the sign only in the comparison. Preserve negative zero.
+            auto finite = [&](int reg) {
+                a.VOp(0x55, 2, 3, reg, 1, 0); // vandnps
+                a.VOp(0xc2, 2, 2, 4, 1, 0);
+                a.Byte(0x11); // ordered less than +infinity
+                a.VOp(0x54, reg, reg, 2, 1, 0);
+            };
+            const int first = k.inputs + static_cast<int>(k.constants.size());
+            auto source = [&](int slot, int temp) {
+                if (slot >= first)
+                    return 5 + slot - first;
+                if (slot >= k.inputs) {
+                    broadcast(temp, 2 + slot - k.inputs);
+                } else {
+                    a.MovLoad(RAX, {R8, -1, slot * 8});
+                    a.VOpMem(0x10, temp, 0, {RAX, RDX}, 1, 0);
+                    finite(temp);
+                }
+                return temp;
+            };
+            const size_t top = a.b.size();
+            a.CmpReg(RDX, R11);
+            const auto done = a.Jae();
+            for (const auto& i : k.code) {
+                uint8_t op;
+                switch (i.op) {
+                case Op::Add: case Op::AddK: op = 0x58; break;
+                case Op::Sub: case Op::KSub: op = 0x5c; break;
+                case Op::Mul: case Op::MulK: op = 0x59; break;
+                default: return false;
+                }
+                int x = source(i.a, 0), y = 1;
+                if (i.op == Op::AddK || i.op == Op::MulK || i.op == Op::KSub)
+                    broadcast(y, 2 + k.constants.size() + i.b);
+                else
+                    y = source(i.b, 1);
+                if (i.op == Op::KSub) std::swap(x, y);
+                const int dst = 5 + i.d - first;
+                a.VOp(op, dst, x, y, 1, 0);
+                finite(dst);
+            }
+            for (size_t j = 0; j < k.outputs.size(); ++j) {
+                const int reg = source(k.outputs[j], 0);
+                a.MovLoad(RAX, {R9, -1, static_cast<int32_t>(j * 8)});
+                a.VOpMem(0x11, reg, 0, {RAX, RDX}, 1, 0);
+            }
+            a.AluImm(0, RDX, 32);
+            a.Jmp(top);
+            a.Patch(done, a.b.size());
+            a.Vzeroupper();
+            a.Ret();
+            bytes = std::move(a.b);
+            return true;
+        }
 
         class Compiler {
         public:
@@ -582,7 +665,7 @@ namespace molang::detail {
             return nullptr;
         std::vector<uint8_t> bytes;
         auto code = std::make_shared<JitCode>();
-        if (!Compiler(k).Build(bytes, code->constants))
+        if (k.narrow ? !FloatBody(k, *code, bytes) : !Compiler(k).Build(bytes, code->constants))
             return nullptr;
         // Entry is placed after a padding prefix: some sanitizers read the
         // bytes just before an indirect call target.
@@ -608,6 +691,15 @@ namespace molang::detail {
 #if defined(__clang__)
     __attribute__((no_sanitize("function")))
 #endif
+    void RunFloatJit(const JitCode& code, const float* const* inputs, float* const* outputs, size_t count) {
+        JitArgs args{inputs, outputs, nullptr, code.floats.data(), count * sizeof(float)};
+        code.entry(&args);
+    }
+
+    // Generated code carries no function-type signature for UBSan to verify.
+#if defined(__clang__)
+    __attribute__((no_sanitize("function")))
+#endif
     bool RunJit(const JitCode& code, const KernelProgram& k, const BatchColumns& columns, std::span<double> result) {
         const size_t whole = columns.count & ~size_t{3};
         if (whole) {
@@ -620,6 +712,7 @@ namespace molang::detail {
         return true;
     }
 #else
+    void RunFloatJit(const JitCode&, const float* const*, float* const*, size_t) {}
     JitCode::~JitCode() = default;
     bool JitAvailable() {
         return false;

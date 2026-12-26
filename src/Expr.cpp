@@ -1,6 +1,7 @@
-#include "molang/gpu.hpp"
+#include "molang/molang.hpp"
 
 #include "Bytecode.hpp"
+#include "MathOps.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -122,11 +123,25 @@ namespace molang {
     }
 
     std::shared_ptr<Expr> Expr::Constant(double v) {
+        return Constant(v, {});
+    }
+
+    std::shared_ptr<Expr> Expr::Constant(double v, const CompileOptions& options) {
+        if (options.bedrockNumbers)
+            v = detail::math::Binary32(v);
         // Packs repeat few numbers very often.
         constexpr size_t kMaxNumbers = 1 << 16;
-        static std::mutex mutex;
-        static std::unordered_map<uint64_t, ExprPtr> numbers;
+        struct Stripe {
+            std::mutex mutex;
+            std::unordered_map<uint64_t, ExprPtr> numbers;
+        };
+        static Stripe caches[2][16];
+        CompileOptions numeric;
+        numeric.bedrockNumbers = options.bedrockNumbers;
         const uint64_t bits = std::bit_cast<uint64_t>(v);
+        // The low mantissa bits are always zero for widened binary32 values.
+        auto& [mutex, numbers] = caches[options.bedrockNumbers][((bits ^ (bits >> 32)) *
+                                                                 0x9e3779b97f4a7c15ULL) >> 60];
         {
             std::lock_guard lock(mutex);
             if (const auto it = numbers.find(bits); it != numbers.end())
@@ -136,16 +151,16 @@ namespace molang {
         char buffer[40];
         std::snprintf(buffer, sizeof buffer, "%.17g", v);
         if (std::isfinite(v) && !std::strpbrk(buffer, "eE")) {
-            made = Parse(buffer);
+            made = Parse(buffer, numeric);
         } else {
-            auto c = detail::Compile("0", CompileOptions{});
+            auto c = detail::Compile("0", numeric);
             c->constantValue = v;
             auto& node = c->ast.nodes[c->ast.Kid(c->ast[c->ast.root], 0)];
             node.number = v;
             made = std::make_shared<Expr>(std::move(c));
         }
         std::lock_guard lock(mutex);
-        if (numbers.size() >= kMaxNumbers)
+        if (numbers.size() >= kMaxNumbers / 16)
             numbers.clear();
         return numbers.try_emplace(bits, std::move(made)).first->second;
     }
@@ -181,7 +196,7 @@ namespace molang {
 
     bool Expr::HasJit() const {
         const auto* plan = impl->Batch();
-        if (!plan || !plan->kernel || impl->traits.loops || !detail::JitAvailable())
+        if (!plan || !plan->kernel || plan->kernel->narrow || impl->traits.loops || !detail::JitAvailable())
             return false;
         std::call_once(plan->jitOnce, [&] {
             plan->jit = detail::CompileJit(*plan->kernel);
@@ -215,6 +230,26 @@ namespace molang {
             CountStat(&Statistics::fallbacks, 1);
         }
         return EvalReference(scope).n;
+    }
+
+    bool Expr::Test(Scope& scope) const {
+        const auto& c = *impl;
+        if (c.constant) {
+            CountStat(&Statistics::evaluations, 1);
+            return c.constantValue != 0;
+        }
+        if (c.scalar) {
+            CountStat(&Statistics::evaluations, 1);
+            double result;
+            if (detail::RunScalar(*c.scalar, scope, result) == detail::Status::Ok) {
+                CountStat(&Statistics::bytecodeEvaluations, 1);
+                return result != 0;
+            }
+            CountStat(&Statistics::fallbacks, 1);
+        }
+        if (c.literal)
+            return c.literal->Truthy();
+        return EvalReference(scope).Truthy();
     }
 
     Value Expr::Eval(Scope& scope) const {
@@ -271,7 +306,6 @@ namespace molang {
         // Lane counts below which adaptive choices are not worth measuring.
         constexpr size_t kJitMinLanes = 64;
         constexpr uint64_t kJitHotLanes = 8192;
-        constexpr size_t kGpuMinLanes = 16384;
 
         double NsPerLane(std::chrono::steady_clock::time_point start, size_t lanes) {
             const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
@@ -293,7 +327,7 @@ namespace molang {
         const auto& c = *plan;
         const size_t n = columns.count;
         if (n == 0)
-            return true;
+            return backend != Backend::GPU;
         const bool stats = detail::StatisticsEnabled();
         const auto start = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         CountStat(&Statistics::batchCalls, 1);
@@ -332,45 +366,30 @@ namespace molang {
                 return false;
             detail::RunJit(*c.jit, *c.kernel, columns, result);
             return done(&Statistics::jitLanes);
-        case Backend::GPU: {
-            auto device = gpu::DefaultDevice();
-            if (!device || !device->Dispatch(*this, columns, result))
-                return false;
-            return done(&Statistics::gpuLanes);
-        }
+        case Backend::GPU:
+            return false; // draw-stage evaluation has no CPU result buffer
         case Backend::Automatic:
             break;
         }
 
-        if (!c.kernel) {
+        if (!c.kernel || (c.kernel->narrow && n < 32)) {
             detail::RunBatchScalar(*c.program, columns, result, 0, n);
             return done(&Statistics::scalarLanes);
         }
-        // GPU: only for large batches on hardware devices, and only while it is
-        // measured to beat the CPU path including transfer and dispatch.
-        if (c.gpuEligible && n >= kGpuMinLanes) {
-            auto device = gpu::DefaultDevice();
-            if (device && !device->Software()) {
-                const uint32_t gpu = c.gpuNsPerLaneX1000.load(std::memory_order_relaxed);
-                const uint32_t cpu = c.cpuNsPerLaneX1000.load(std::memory_order_relaxed);
-                if (cpu != 0 && (gpu == 0 || gpu < cpu)) {
-                    const auto t = std::chrono::steady_clock::now();
-                    if (device->Dispatch(*this, columns, result)) {
-                        Record(c.gpuNsPerLaneX1000, NsPerLane(t, n));
-                        return done(&Statistics::gpuLanes);
-                    }
-                    CountStat(&Statistics::fallbacks, 1);
-                }
-            }
+        if (c.kernel->narrow) {
+            detail::RunKernel(*c.kernel, columns, result);
+            return done(&Statistics::simdLanes);
         }
-        const uint64_t seen = c.lanes.fetch_add(n, std::memory_order_relaxed) + n;
-        const bool measure = c.gpuEligible && n >= kGpuMinLanes;
+        // Stop contending on the shared counter after warmup.
+        uint64_t seen = c.lanes.load(std::memory_order_relaxed);
+        if (seen < kJitHotLanes)
+            seen = c.lanes.fetch_add(n, std::memory_order_relaxed) + n;
         // Native code once the expression is hot, and only while it measures
         // faster than the SIMD kernel on this machine.
         const int decision = c.jitDecision.load(std::memory_order_relaxed);
         const bool hot = decision >= 0 && n >= kJitMinLanes &&
                          (c.jitReady.load(std::memory_order_acquire) || seen >= kJitHotLanes);
-        const bool timed = measure || (hot && decision == 0);
+        const bool timed = hot && decision == 0;
         const auto t = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (hot && HasJit()) {
             const bool trial = decision == 0;
@@ -379,8 +398,6 @@ namespace molang {
                 detail::RunJit(*c.jit, *c.kernel, columns, result);
                 if (trial)
                     Record(c.jitNsX1000, NsPerLane(t, n));
-                else if (measure)
-                    Record(c.cpuNsPerLaneX1000, NsPerLane(t, n));
                 if (trial && round >= 8)
                     c.jitDecision.store(c.jitNsX1000.load() < c.simdNsX1000.load() ? 1 : -1,
                                         std::memory_order_relaxed);
@@ -393,16 +410,20 @@ namespace molang {
             c.jitDecision.store(-1, std::memory_order_relaxed);
         }
         detail::RunKernel(*c.kernel, columns, result);
-        if (measure)
-            Record(c.cpuNsPerLaneX1000, NsPerLane(t, n));
         return done(&Statistics::simdLanes);
     }
 
     bool Expr::EvaluateBatch(std::span<Scope> scopes, std::span<double> output, Backend backend) const {
-        const auto* plan = impl->Batch();
-        if (output.size() != scopes.size())
+        if (output.size() != scopes.size() || backend == Backend::GPU)
             return false;
-        const bool perScope = !plan || !plan->signature.outputs.empty();
+        if (impl->constant && backend == Backend::Automatic && !detail::StatisticsEnabled()) {
+            std::fill(output.begin(), output.end(), impl->constantValue);
+            return true;
+        }
+        const auto* plan = impl->Batch();
+        const bool perScope = !plan || plan->ordered || !plan->signature.outputs.empty() ||
+            (backend == Backend::Automatic && (scopes.size() < 8 ||
+             (impl->scalar && impl->scalar->direct != detail::Op::Ret)));
         if (perScope || backend == Backend::Reference || backend == Backend::Bytecode) {
             if (backend == Backend::SIMD || backend == Backend::JIT || backend == Backend::GPU ||
                 (backend == Backend::Scalar && !plan))
@@ -419,12 +440,32 @@ namespace molang {
         // numbers are re-evaluated per scope afterwards.
         const size_t n = scopes.size();
         const auto& inputs = plan->signature.inputs;
-        thread_local std::vector<double> storage;
-        thread_local std::vector<const double*> pointers;
-        thread_local std::vector<uint8_t> slow;
+        // Host callbacks may themselves evaluate a batch on this thread.
+        struct Scratch {
+            std::vector<double> storage;
+            std::vector<const double*> pointers;
+            std::vector<uint8_t> slow;
+            bool busy = false;
+        };
+        thread_local Scratch shared;
+        Scratch nested;
+        auto& [storage, pointers, slow, busy] = shared.busy ? nested : shared;
+        struct Guard {
+            bool& flag;
+            ~Guard() { flag = false; }
+        } guard{busy};
+        busy = true;
         storage.resize(inputs.size() * n);
         pointers.resize(inputs.size());
-        slow.assign(n, 0);
+        slow.resize(n);
+        bool anySlow = false;
+        const auto markSlow = [&](size_t k) {
+            if (!anySlow) {
+                std::fill(slow.begin(), slow.end(), 0);
+                anySlow = true;
+            }
+            slow[k] = 1;
+        };
         for (size_t i = 0; i < inputs.size(); ++i) {
             double* col = storage.data() + i * n;
             pointers[i] = col;
@@ -438,22 +479,12 @@ namespace molang {
                         if (value->IsNumber())
                             v = value->n;
                         else
-                            slow[k] = 1;
+                            markSlow(k);
                     }
                     break;
                 case BatchInput::Kind::Query:
-                    if (s.host) {
-                        switch (s.host->QueryNumber(in.id, ResolveQuery(SymbolName(in.id)), in.args, v)) {
-                        case Host::Status::Missing:
-                            v = 0;
-                            break;
-                        case Host::Status::Number:
-                            break;
-                        case Host::Status::Other:
-                            slow[k] = 1;
-                            break;
-                        }
-                    }
+                    if (detail::ReadQuery(s, in.id, in.code, in.args, v) == Host::Status::Other)
+                        markSlow(k);
                     break;
                 case BatchInput::Kind::Context:
                     if (s.host) {
@@ -462,7 +493,7 @@ namespace molang {
                             if (out.IsNumber())
                                 v = out.n;
                             else
-                                slow[k] = 1;
+                                markSlow(k);
                         }
                     }
                     break;
@@ -484,6 +515,8 @@ namespace molang {
         columns.inputs = pointers;
         if (!EvaluateColumns(columns, output, backend))
             return false;
+        if (!anySlow)
+            return true;
         for (size_t k = 0; k < n; ++k)
             if (slow[k])
                 output[k] = Number(scopes[k]);
@@ -523,11 +556,13 @@ namespace molang {
         };
         std::unordered_map<Key, Entry, Hash, Equal> byText;
         std::unordered_map<Key, std::weak_ptr<Expr>, Hash, Equal> byCanonical;
+        size_t sweepAt = 0;
         Stats stats;
     };
 
     ExpressionCache::ExpressionCache(size_t capacity) : state(std::make_unique<State>()) {
         state->capacity = std::max<size_t>(capacity, 1);
+        state->sweepAt = state->capacity * 2;
     }
 
     ExpressionCache::~ExpressionCache() = default;
@@ -555,7 +590,9 @@ namespace molang {
         const auto existing = state->byText.find(key);
         if (existing != state->byText.end())
             return existing->second.expr;
-        auto& canonical = state->byCanonical[State::Key{compiled->canonical, options}];
+        // Invalid token streams can have the same prefix as a valid expression.
+        std::weak_ptr<Expr> invalid;
+        auto& canonical = compiled->ok ? state->byCanonical[State::Key{compiled->canonical, options}] : invalid;
         ExprPtr expr = canonical.lock(); // identical expression from another source text
         if (!expr) {
             expr = std::make_shared<Expr>(std::move(compiled));
@@ -569,8 +606,13 @@ namespace molang {
             state->order.pop_back();
             ++state->stats.evictions;
         }
-        if (state->byCanonical.size() > state->capacity * 2)
+        // Large packs can retain more live expressions than the LRU capacity.
+        // Amortize sweeps over new entries instead of rescanning on every miss.
+        if (state->byCanonical.size() > state->sweepAt) {
             std::erase_if(state->byCanonical, [](const auto& e) { return e.second.expired(); });
+            const auto live = state->byCanonical.size();
+            state->sweepAt = live + std::max(state->capacity, live / 2);
+        }
         return expr;
     }
 
@@ -579,6 +621,7 @@ namespace molang {
         state->byText.clear();
         state->order.clear();
         state->byCanonical.clear();
+        state->sweepAt = state->capacity * 2;
     }
 
     ExpressionCache::Stats ExpressionCache::GetStats() const {
@@ -596,8 +639,5 @@ namespace molang {
     void InitializeBackends() {
         (void)SelectedSimd();
         (void)HostCpu();
-        if (!gpu::DefaultDevice())
-            if (auto device = gpu::CreateOpenCLDevice(false))
-                gpu::SetDefaultDevice(std::move(device));
     }
 }

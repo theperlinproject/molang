@@ -81,6 +81,20 @@ namespace molang::detail {
     // Ease function identifiers: curve * 3 + mode (0 in, 1 out, 2 in_out).
     enum class EaseCurve : uint8_t { Quad, Cubic, Quart, Quint, Sine, Expo, Circ, Back, Elastic, Bounce, Count };
 
+    inline bool Builtin(QueryCode code) {
+        switch (code) {
+        case QueryCode::Any:
+        case QueryCode::All:
+        case QueryCode::ApproxEq:
+        case QueryCode::CountValues:
+        case QueryCode::CombineEntities:
+        case QueryCode::InRange:
+            return true;
+        default:
+            return false;
+        }
+    }
+
     using NodeId = uint32_t;
     inline constexpr NodeId NoNode = 0xffffffffu;
 

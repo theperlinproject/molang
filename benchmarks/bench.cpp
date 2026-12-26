@@ -100,7 +100,7 @@ namespace {
         }
     }
 
-    void RunCase(const Case& c, size_t lanes, int reps, const std::shared_ptr<molang::gpu::Device>& gpu) {
+    void RunCase(const Case& c, size_t lanes, int reps) {
         auto expr = molang::Expr::Parse(c.text);
         Columns vars, queries;
         // Discover inputs by name from the source text.
@@ -179,13 +179,6 @@ namespace {
             Report(c.name, "jit-avx", lanes, Best([&] { expr->EvaluateColumns(cols, out, Backend::JIT); }, reps, lanes));
         Report(c.name, "automatic", lanes,
                Best([&] { expr->EvaluateColumns(cols, out, Backend::Automatic); }, reps, lanes));
-        if (gpu && gpu->Dispatch(*expr, cols, out))
-            Report(c.name, gpu->Software() ? "opencl-software" : "opencl-gpu", lanes,
-                   Best([&] { gpu->Dispatch(*expr, cols, out); }, std::max(2, reps / 4), lanes));
-        for (double v : out)
-            checksum += v;
-        static volatile double sink;
-        sink = checksum;
     }
 
     void Compilation() {
@@ -251,19 +244,15 @@ int main(int argc, char** argv) {
             json = std::fopen(argv[++i], "w");
     }
     molang::InitializeBackends();
-    auto gpu = molang::gpu::DefaultDevice();
-    if (!gpu)
-        gpu = molang::gpu::CreateOpenCLDevice(true);
     const auto& cpu = molang::HostCpu();
-    std::printf("cpu: sse2=%d sse4.1=%d avx=%d avx2=%d avx512f=%d neon=%d; selected simd: %s; gpu: %s\n", cpu.sse2,
-                cpu.sse41, cpu.avx, cpu.avx2, cpu.avx512f, cpu.neon, molang::SelectedSimd(),
-                gpu ? gpu->Name() : "none");
+    std::printf("cpu: sse2=%d sse4.1=%d avx=%d avx2=%d avx512f=%d neon=%d; selected simd: %s\n", cpu.sse2,
+                cpu.sse41, cpu.avx, cpu.avx2, cpu.avx512f, cpu.neon, molang::SelectedSimd());
     if (json)
         std::fprintf(json, "{\"selected_simd\": \"%s\", \"results\": [", molang::SelectedSimd());
     const std::vector<size_t> sizes = quick ? std::vector<size_t>{1024} : std::vector<size_t>{64, 1024, 65536};
     for (size_t lanes : sizes)
         for (const auto& c : kCases)
-            RunCase(c, lanes, quick ? 5 : (lanes > 10000 ? 7 : 31), gpu);
+            RunCase(c, lanes, quick ? 5 : (lanes > 10000 ? 7 : 31));
     Compilation();
     Threads(quick ? 65536 : 1 << 20);
     if (json) {

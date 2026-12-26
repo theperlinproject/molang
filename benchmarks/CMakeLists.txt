@@ -11,3 +11,12 @@ if(MOLANG_ORIGINAL_DIR)
     target_link_libraries(molang-bench PRIVATE molang_original)
     target_compile_definitions(molang-bench PRIVATE MOLANG_BENCH_ORIGINAL=1)
 endif()
+
+add_executable(molang-frames frames.cpp)
+target_link_libraries(molang-frames PRIVATE molang::molang)
+
+add_executable(molang-particles particles.cpp)
+target_link_libraries(molang-particles PRIVATE molang::molang)
+
+add_executable(molang-native native.cpp)
+target_link_libraries(molang-native PRIVATE molang::molang)

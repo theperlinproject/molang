@@ -88,8 +88,8 @@ namespace {
         Expect("variable.x", 3, x3);
         Expect("Variable.X * 2", 6, x3);
         Expect("Math.Sin(90)", 1);
-        Expect("MATH.PI", std::numbers::pi);
-        Expect("math.pi * 2", 2 * std::numbers::pi);
+        Expect("MATH.PI", std::numbers::pi_v<float>);
+        Expect("math.pi * 2", 2 * std::numbers::pi_v<float>);
         Expect("v.missing", 0);
         Expect("q.unknown_query", 0);
         Expect("q.unknown_query(1, 2)", 0);
@@ -169,7 +169,7 @@ namespace {
         Expect("t.s = 0; for_each(t.e, q.list, { t.s = t.s + t.e; (t.e == 2) ? { break; }; }); return t.s;", 3);
         Expect("t.n = 0; for_each(t.e, 5, { t.n = t.n + 1; }); return t.n;", 0);
         // A short constant loop must keep each rounding step and respect both limits.
-        Expect("t.s = 0; loop(8, { t.s = t.s + v.a * 0.5; }); return t.s;", 0.39999999999999997,
+        Expect("t.s = 0; loop(8, { t.s = t.s + v.a * 0.5; }); return t.s;", 0.40000003576278687,
                [](auto& s) { s.variables["a"] = Value::Num(0.1); });
         for (int budget : {2, 3, 4}) {
             molang::CompileOptions options;
@@ -251,7 +251,7 @@ namespace {
         Expect("math.ceil(-1.5)", -1);
         Expect("math.round(2.5)", 3);
         Expect("math.round(-2.5)", -3);
-        Expect("math.round(0.49999999999999994)", 0);
+        Expect("math.round(0.49999999999999994)", 1);
         Expect("math.trunc(-1.7)", -1);
         Expect("math.clamp(5, 0, 3)", 3);
         Expect("math.clamp(-5, 0, 3)", 0);
@@ -284,18 +284,26 @@ namespace {
         Expect("math.ease_in_back(0, 1, 0)", 0);
         Expect("math.ease_out_bounce(0, 1, 1)", 1);
         Expect("math.ease_in_elastic(0, 1, 1)", 1);
-        constexpr double overshoot = 1.70158 * 1.525;
-        constexpr double half = 0.25 * ((overshoot + 1) * 0.5 - overshoot) / 2;
+        constexpr float overshoot = 2.59490943f;
+        constexpr float half = 0.25f * ((overshoot + 1) * 0.5f - overshoot) / 2;
         Expect("math.ease_in_out_back(0, 1, 0.25)", half);
         Expect("math.ease_in_out_back(0, 1, 0.75)", 1 - half);
         Expect("math.ease_in_out_back(0, 1, v.t)", half, [](auto& s) { s.variables["t"] = Value::Num(0.25); });
         Expect("math.ease_in_out_back(0, 1, v.t)", 1 - half, [](auto& s) { s.variables["t"] = Value::Num(0.75); });
         Expect("math.sinh(0) + math.cosh(0) + math.tanh(0)", 1);
-        Expect("math.sin(v.a) * 2", std::sin(30 * std::numbers::pi / 180) * 2,
+        Expect("math.sin(v.a) * 2", 1.0,
                [](auto& s) { s.variables["a"] = Value::Num(30); });
     }
 
     void FloatingPoint() {
+        // Keep the original nonfinite/denormal suite for the explicit double mode.
+        const auto Expect = [](const std::string& source, double want, const Setup& setup = {}) {
+            auto expr = molang::Expr::Parse(source, {.bedrockNumbers = false});
+            molang::Scope s;
+            if (setup) setup(s);
+            if (!Same(expr->Number(s), want) || !Same(expr->NumberInterpreted(s), want))
+                Fail("double precision " + source);
+        };
         Expect("0 * -1", -0.0);
         Expect("-0 == 0", 1);
         Expect("math.sqrt(-1)", 0);
@@ -376,10 +384,14 @@ namespace {
         if (molang::Expr::Parse("((((v.a))))", shallow)->Ok() || !molang::Expr::Parse("((((v.a))))")->Ok())
             Fail("expressions with other options were shared");
         for (double number : {1.0, -0.0, 1e-7, 1e300, 0.1}) {
-            auto constant = molang::Expr::Constant(number);
+            auto single = molang::Expr::Constant(number);
+            const float expected = static_cast<float>(number);
+            if (!Same(single->Number(s), std::isfinite(expected) ? expected : 0.f))
+                Fail("default constant " + std::to_string(number));
+            auto constant = molang::Expr::Constant(number, {.bedrockNumbers = false});
             if (!constant->IsConstant() || !Same(constant->Number(s), number) || !Same(constant->Eval(s).n, number))
                 Fail("wrong constant for " + std::to_string(number));
-            if (constant != molang::Expr::Constant(number))
+            if (constant != molang::Expr::Constant(number, {.bedrockNumbers = false}))
                 Fail("equal constants were not shared");
         }
     }

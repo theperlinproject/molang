@@ -1,6 +1,7 @@
-#include "Ast.hpp"
+#include "BedrockMath.hpp"
 
 #include <array>
+#include <charconv>
 #include <clocale>
 #include <cmath>
 #include <cstdlib>
@@ -39,6 +40,7 @@ namespace molang::detail {
             AndAnd,
             OrOr,
             Assign,
+            Dot,
             Arrow,
             Error,
         };
@@ -61,6 +63,14 @@ namespace molang::detail {
         }
 
         double ParseNumber(std::string_view text) {
+            // Fast locale-independent path on platforms with floating from_chars.
+#if !defined(__APPLE__) && !defined(__EMSCRIPTEN__) && (!defined(_LIBCPP_VERSION) || _LIBCPP_VERSION >= 200000)
+            double value = 0;
+            auto end = text.data() + text.size();
+            auto parsed = std::from_chars(text.data(), end, value, std::chars_format::fixed);
+            if (parsed.ec == std::errc{} && parsed.ptr == end)
+                return value;
+#endif
             char buffer[64];
             const size_t n = std::min(text.size(), sizeof(buffer) - 1);
             std::memcpy(buffer, text.data(), n);
@@ -114,6 +124,12 @@ namespace molang::detail {
                     t.type = Tok::String;
                     t.text = src.substr(pos + 1, close - pos - 1);
                     pos = close + 1;
+                    return t;
+                }
+                if (c == '.') {
+                    ++pos;
+                    t.type = Tok::Dot;
+                    t.text = src.substr(pos - 1, 1);
                     return t;
                 }
                 if (IsIdentStart(c)) {
@@ -418,7 +434,17 @@ namespace molang::detail {
 
             NodeId Ternary() {
                 Depth guard(*this);
-                const NodeId cond = Coalesce();
+                NodeId cond = Coalesce();
+                if (options.minEngineVersion < 11810) {
+                    while (ok() && Accept(Tok::Question)) {
+                        const NodeId yes = Ternary();
+                        if (Accept(Tok::Colon))
+                            cond = Make(NodeKind::Ternary, {cond, yes, Coalesce()});
+                        else
+                            return Make(NodeKind::Conditional, {cond, yes});
+                    }
+                    return cond;
+                }
                 if (!Accept(Tok::Question))
                     return cond;
                 const NodeId yes = Ternary();
@@ -436,14 +462,20 @@ namespace molang::detail {
 
             NodeId Or() {
                 NodeId l = And();
-                while (ok() && Accept(Tok::OrOr))
-                    l = Make(NodeKind::Or, {l, And()});
+                while (ok()) {
+                    if (Accept(Tok::OrOr))
+                        l = Make(NodeKind::Or, {l, And()});
+                    else if (options.minEngineVersion < 11820 && Accept(Tok::AndAnd))
+                        l = Make(NodeKind::And, {l, And()});
+                    else
+                        break;
+                }
                 return l;
             }
 
             NodeId And() {
                 NodeId l = Equality();
-                while (ok() && Accept(Tok::AndAnd))
+                while (ok() && options.minEngineVersion >= 11820 && Accept(Tok::AndAnd))
                     l = Make(NodeKind::And, {l, Equality()});
                 return l;
             }
@@ -468,7 +500,11 @@ namespace molang::detail {
             NodeId Relational() {
                 NodeId l = Additive();
                 while (ok()) {
-                    if (Accept(Tok::Lt))
+                    if (options.minEngineVersion < 11820 && Accept(Tok::EqEq))
+                        l = Bin(l, BinaryOp::Eq, Additive());
+                    else if (options.minEngineVersion < 11820 && Accept(Tok::NotEq))
+                        l = Bin(l, BinaryOp::Ne, Additive());
+                    else if (Accept(Tok::Lt))
                         l = Bin(l, BinaryOp::Lt, Additive());
                     else if (Accept(Tok::Gt))
                         l = Bin(l, BinaryOp::Gt, Additive());
@@ -536,6 +572,14 @@ namespace molang::detail {
                         } else {
                             base = ast.Add(n, {base, index});
                         }
+                    } else if (Accept(Tok::Dot)) {
+                        if (tok.type != Tok::Ident) {
+                            Fail("expected member after '.'");
+                            break;
+                        }
+                        const auto path = LowerCopy(tok.text);
+                        base = Members(base, Split(path), 0);
+                        Advance();
                     } else if (Accept(Tok::Arrow)) {
                         const NodeId target = Primary();
                         if (ok() && ast[target].kind != NodeKind::Variable && ast[target].kind != NodeKind::Query &&
@@ -611,15 +655,12 @@ namespace molang::detail {
                     return Members(ast.Add(n), parts, 2);
                 }
                 if (ns == "query") {
-                    if (parts.size() > 2) {
-                        n.kind = NodeKind::Unknown;
-                        n.symbol = Intern(id);
-                        return ast.Add(n);
-                    }
+                    if (call && parts.size() > 2)
+                        Fail("cannot call a query member");
                     n.kind = NodeKind::Query;
                     n.symbol = Intern(name);
                     n.query = ResolveQuery(name);
-                    return ast.AddList(n, args);
+                    return Members(ast.AddList(n, args), parts, 2);
                 }
                 if (ns == "math") {
                     if (parts.size() == 2 && name == "pi" && !call)
@@ -630,6 +671,10 @@ namespace molang::detail {
                         n.kind = NodeKind::Unknown;
                         n.symbol = Intern(id);
                         return ast.Add(n);
+                    }
+                    if (args.size() != bedrock::Describe(fn).arity) {
+                        Fail("incorrect argument count for math function");
+                        return ast.Number(0);
                     }
                     if (fn == MathFn::Pi)
                         return ast.Number(std::numbers::pi);
